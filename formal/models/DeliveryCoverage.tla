@@ -43,6 +43,17 @@ BalancedAssignmentUsesEveryReplica ==
             concurrency == topology[2]
         IN /\ replicas * concurrency >= 8
            /\ (replicas - 1) * concurrency < 8
+CompatibilityPartitions == 0..7
+CompatibilityWorkers == {1, 2, 4, 8}
+CompatibilityAssigned(workers, member) == {p \in CompatibilityPartitions : p \div (8 \div workers) = member}
+CompatibilityUniquePartitionCoverage ==
+    \A workers \in CompatibilityWorkers :
+        LET members == 0..(workers - 1)
+        IN /\ UNION {CompatibilityAssigned(workers, m) : m \in members} = CompatibilityPartitions
+           /\ \A p \in CompatibilityPartitions :
+                  Cardinality({m \in members : p \in CompatibilityAssigned(workers, m)}) = 1
+           /\ \A m \in members : Cardinality(CompatibilityAssigned(workers, m)) * workers = 8
+ASSUME CompatibilityUniquePartitionCoverage
 Init ==
     /\ peerEnabled \in BOOLEAN
     /\ salesPolicy \in SalesPolicies

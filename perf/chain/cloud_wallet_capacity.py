@@ -26,7 +26,9 @@ DEBIT_PAIRS = ('component-event-debit', 'component-event-debit-reverse')
 HOLD_PAIRS = ('component-event-hold', 'component-event-hold-reverse')
 SUBMIT_PAIRS = ('component-event-submit', 'component-event-submit-reverse')
 INDEX_PAIRS = ('component-event-index', 'component-event-index-reverse')
-PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS, *SUBMIT_PAIRS, *INDEX_PAIRS)
+SHARE_PAIRS = ('component-event-share', 'component-event-share-reverse')
+COMPAT_PAIRS = ('component-event-compat', 'component-event-compat-reverse')
+PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS, *SUBMIT_PAIRS, *INDEX_PAIRS, *SHARE_PAIRS, *COMPAT_PAIRS)
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -45,7 +47,8 @@ def resolve_batch_profile():
 
 
 def batch_profile_options(profile, service):
-    require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded', 'hold', 'local', 'omit'),
+    require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded', 'hold',
+                        'local', 'omit', 'shared', 'compact'),
             'Unsupported checkout batch profile')
     if service == 'order':
         return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack')).lower()]

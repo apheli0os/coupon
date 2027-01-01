@@ -156,7 +156,7 @@ class OrderServiceIntegrationIT {
         registry.add("spring.task.scheduling.enabled", () -> "false");
         registry.add("mall.order.reservation-scan-initial-ms", () -> "3600000");
         registry.add("mall.kafka.topic.partitions", () -> "1");
-        registry.add("spring.kafka.listener.concurrency", () -> "1");
+        registry.add("spring.kafka.listener.concurrency", () -> System.getProperty("spring.kafka.listener.concurrency", "1"));
         registry.add("spring.datasource.url", MYSQL::getJdbcUrl);
         registry.add("spring.datasource.username", MYSQL::getUsername);
         registry.add("spring.datasource.password", MYSQL::getPassword);
@@ -302,6 +302,7 @@ class OrderServiceIntegrationIT {
     @Test
     void compatibilityReadersResumeCommittedOffsetsAndProcessBacklogsAfterReassignment(
             @Autowired KafkaListenerEndpointRegistry registry) throws Exception {
+        boolean singleCompatibilityWorker = "1".equals(System.getProperty("mall.order.kafka.compatibility-workers"));
         try (var admin = org.apache.kafka.clients.admin.Admin.create(
                 Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
             for (boolean durable : List.of(false, true)) {
@@ -325,6 +326,9 @@ class OrderServiceIntegrationIT {
                 try {
                     await().atMost(Duration.ofSeconds(30)).until(() -> listener.getAssignedPartitions() != null
                             && listener.getAssignedPartitions().contains(shard));
+                    if (singleCompatibilityWorker) {
+                        assertSingleReader(admin, listener, group);
+                    }
                     long initial = publishCompatibilityOrder(topic, first);
                     awaitCompatibilityCommit(admin, group, shard, initial, first);
                     listener.stop();
@@ -337,6 +341,9 @@ class OrderServiceIntegrationIT {
                             .get(5, TimeUnit.SECONDS).get(shard).offset());
                     listener.start();
                     awaitCompatibilityCommit(admin, group, shard, queued, second);
+                    if (singleCompatibilityWorker) {
+                        assertSingleReader(admin, listener, group);
+                    }
                     long latest = publishCompatibilityOrder(topic, live);
                     awaitCompatibilityCommit(admin, group, shard, latest, live);
                     assertEquals(3, jdbcTemplate.queryForObject(
@@ -350,6 +357,16 @@ class OrderServiceIntegrationIT {
                 }
             }
         }
+    }
+
+    private static void assertSingleReader(org.apache.kafka.clients.admin.Admin admin,
+                                           org.springframework.kafka.listener.MessageListenerContainer listener,
+                                           String group) throws Exception {
+        var concurrent = org.junit.jupiter.api.Assertions.assertInstanceOf(
+                org.springframework.kafka.listener.ConcurrentMessageListenerContainer.class, listener);
+        assertEquals(1, concurrent.getConcurrency());
+        assertEquals(1, concurrent.getContainers().size());
+        assertEquals(1, admin.describeConsumerGroups(List.of(group)).all().get(5, TimeUnit.SECONDS).get(group).members().size());
     }
 
     private SeckillOrderMessage compatibilityOrder(boolean durable, long activity, long user) {

@@ -618,10 +618,13 @@ class Runner:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
 
+    def container_cpus(self, suffix):
+        return self.servers
+
     def start(self, suffix, image, port, config, *args):
         alias = self.name + '-' + suffix
         env_args = [item for key in config for item in ('-e', key)]
-        cmd = ['docker', 'run', '-d', '--rm', '--name', alias, '--network', self.name, '--cpuset-cpus', self.servers,
+        cmd = ['docker', 'run', '-d', '--rm', '--name', alias, '--network', self.name, '--cpuset-cpus', self.container_cpus(suffix),
                '--log-opt', 'max-size=8m', '--log-opt', 'max-file=2', '-p', '127.0.0.1:' + port, *env_args, image, *args]
         cid = execute(cmd, os.environ | config, timeout=160)
         require(re.fullmatch('[0-9a-f]{64}', cid), 'Unexpected container identity')
@@ -1140,7 +1143,9 @@ class Runner:
                                            'component-event-wallet-reverse', 'component-event-hold',
                                            'component-event-hold-reverse', 'component-event-submit',
                                            'component-event-submit-reverse', 'component-event-index',
-                                           'component-event-index-reverse'):
+                                           'component-event-index-reverse', 'component-event-share',
+                                           'component-event-share-reverse', 'component-event-compat',
+                                           'component-event-compat-reverse'):
             record_service_cost(result, service_start, end_services, clk, elapsed)
         result['observed_compiler_cpu_ms'] = {}
         for service, app in self.apps.items():

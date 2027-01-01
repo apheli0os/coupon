@@ -177,12 +177,17 @@ class EventComparisonTest(unittest.TestCase):
                 t.experiment, t.idle_pair = suite, True
                 t.data = dict(background_order_flags=cloud_background.settings(True), hold_recovery=arm == 'hold', local_submit=arm == 'local',
                               early_intake=arm == 'early', reuse_created=arm == 'reuse')
+                if suite in pair.COMPAT_PAIRS:
+                    t.data['compatibility_workers'] = 1 if arm == 'compact' else 8
                 with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
                     order = t.service_options('order', 'order', 23183)
                     gateway = t.service_options('gateway', 'gateway', 23180)
                 if suite in pair.SUBMIT_PAIRS:
                     self.assertEqual('--mall.submit.local-inflight=' + str(arm == 'local').lower(), order.pop())
-                self.assertEqual(cloud_background.settings(True), order[:-1])
+                expected_order = cloud_background.settings(True)
+                if suite in pair.COMPAT_PAIRS:
+                    expected_order.append('--mall.order.kafka.compatibility-workers=' + ('1' if arm == 'compact' else '8'))
+                self.assertEqual(expected_order, order[:-1])
                 self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm == 'reuse').lower(), order[-1])
                 expected_flags = ['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()]
                 if suite in pair.HOLD_PAIRS:
@@ -192,6 +197,29 @@ class EventComparisonTest(unittest.TestCase):
                 if suite in pair.PAYMENT_PAIRS:
                     expected = (*expected, 80)
                 self.assertEqual(expected, pair.probe_rates(suite))
+
+    def test_only_brokers_can_share_the_existing_driver_cpu(self):
+        trial = pair.EventTrial.__new__(pair.EventTrial)
+        trial.servers, trial.client = '2,5,6', '9'
+        trial.data = dict(cpu_set=dict(services=trial.servers, client=trial.client))
+        for suite in pair.SHARE_PAIRS:
+            for arm in pair.PROFILES[suite]:
+                trial.experiment, trial.arm = suite, arm
+                masks = {name: [2, 5, 6] for name in ('order', 'coupon', 'seckill', 'gateway', 'mysql', 'redis')}
+                for broker in ('1', '2', '3'):
+                    masks[broker] = [2, 5, 6, 9] if arm == 'shared' else [2, 5, 6]
+                trial.pids = {name: i for i, name in enumerate(masks)}
+                for service, allowed in masks.items():
+                    self.assertEqual(','.join(map(str, allowed)), trial.container_cpus(service))
+                by_pid = {trial.pids[name]: set(allowed) for name, allowed in masks.items()}
+                with patch.object(pair.os, 'sched_getaffinity', side_effect=by_pid.__getitem__, create=True):
+                    trial.check_affinity()
+                    self.assertEqual(masks, trial.data['process_affinity'])
+                    by_pid[trial.pids['mysql']].add(9)
+                    with self.assertRaises(RuntimeError):
+                        trial.check_affinity()
+        with self.assertRaises(RuntimeError):
+            pair.expected_affinity(dict(services='0,1,2', client='2'), True)
 
     def test_omission_requires_direct_reads_and_measured_lock_cleanup(self):
         for suite in pair.INDEX_PAIRS:
@@ -277,6 +305,8 @@ class EventComparisonTest(unittest.TestCase):
             with self.subTest(enabled=enabled, idle=idle):
                 trial = pair.EventTrial.__new__(pair.EventTrial)
                 trial.idle_pair = idle
+                trial.experiment = pair.IDLE_PAIR if idle else pair.EVENT_PAIR
+                trial.data = {}
                 trial.enabled = enabled
                 trial.fetch_times = [1.0, 3.0]
 

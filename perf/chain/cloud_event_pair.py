@@ -10,8 +10,8 @@ import cloud_profile
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
-    ACK_PAIR, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS,
-    HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, PAYMENT_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
+    ACK_PAIR, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS,
+    HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
@@ -36,6 +36,10 @@ PROFILES = {
     SUBMIT_PAIRS[1]: ('local', 'baseline'),
     INDEX_PAIRS[0]: ('baseline', 'omit'),
     INDEX_PAIRS[1]: ('omit', 'baseline'),
+    SHARE_PAIRS[0]: ('baseline', 'shared'),
+    SHARE_PAIRS[1]: ('shared', 'baseline'),
+    COMPAT_PAIRS[0]: ('baseline', 'compact'),
+    COMPAT_PAIRS[1]: ('compact', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -158,6 +162,18 @@ def valid_offsets(offsets, empty, expected=0):
             and (sum(offsets['current']) == 0 if empty else sum(offsets['current']) >= expected))
 
 
+BROKERS = ('1', '2', '3')
+
+
+def expected_affinity(cpu_set, shared):
+    servers = sorted(map(int, cpu_set['services'].split(',')))
+    client = int(cpu_set['client'])
+    require(len(set(servers)) == len(servers) == 3 and client not in servers, 'Expected three service CPUs and one driver CPU')
+    brokers = sorted([*servers, client]) if shared else servers
+    return {name: (brokers if name in BROKERS else servers)
+            for name in (*BROKERS, 'mysql', 'redis', 'order', 'coupon', 'gateway', 'seckill')}
+
+
 def validate_arms(control, trial):
     require(control.get('passed') is True and trial.get('passed') is True, 'Both arms must reconcile')
     for key in ('revision', 'partitions', 'cpu_set', 'durability', 'inflight_limit', 'payment_priority', 'sales_policy'):
@@ -181,6 +197,13 @@ def validate_arms(control, trial):
                 require(arm.get('local_submit') == (arm['batch_profile'] == 'local'), 'Changed submit guard')
             if suite in INDEX_PAIRS:
                 require(arm.get('omit_eviction') == (arm['batch_profile'] == 'omit'), 'Changed wallet index policy')
+    if suite in SHARE_PAIRS:
+        for arm in (control, trial):
+            expected = expected_affinity(arm['cpu_set'], arm['batch_profile'] == 'shared')
+            require(arm.get('process_affinity') == expected, 'Unverified benchmark CPU placement')
+    if suite in COMPAT_PAIRS:
+        for arm, workers in ((control, 8), (trial, 1)):
+            require(arm.get('compatibility_workers') == workers, 'Unexpected compatibility consumer count')
     if suite in FETCH_PAIRS:
         for arm, extended in ((control, False), (trial, True)):
             require(arm.get('coupon_flags') == coupon_fetch_flags(extended, suite in WALLET_FETCH),
@@ -273,7 +296,7 @@ def paired_rates(control, trial):
                     and counts['sales_entry_messages'] >= row['paid'], 'Unverified event batches')
             if data['experiment'] == IDLE_PAIR or data['experiment'] in OBSERVED_PAIRS:
                 require(isinstance(row.get('consumer_seconds'), (int, float)) and row['consumer_seconds'] > 0
-                        and row.get('consumer_activity') == cloud_background.stage(row),
+                        and row.get('consumer_activity') == cloud_background.stage(row, data.get('compatibility_workers', 8)),
                         'Incomplete background consumer observations')
             rates[row['rate']] = row
         return rates
@@ -343,9 +366,22 @@ class EventTrial(WalletCapacityCheckout):
             self.data['local_submit'] = profile == 'local'
         if suite in INDEX_PAIRS:
             self.data['omit_eviction'] = profile == 'omit'
+        if suite in COMPAT_PAIRS:
+            self.data['compatibility_workers'] = 1 if profile == 'compact' else 8
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
+
+    def container_cpus(self, suffix):
+        if self.experiment in SHARE_PAIRS and self.arm == 'shared' and suffix in BROKERS:
+            return self.servers + ',' + self.client
+        return super().container_cpus(suffix)
+
+    def check_affinity(self):
+        expected = expected_affinity(self.data['cpu_set'], self.arm == 'shared')
+        actual = {name: sorted(os.sched_getaffinity(self.pids[name])) for name in expected}
+        require(actual == expected, 'Unexpected process CPU affinity')
+        self.data['process_affinity'] = actual
 
     def resolve_profile(self):
         return self.arm
@@ -370,6 +406,8 @@ class EventTrial(WalletCapacityCheckout):
         options = super().service_options(service, name, port)
         if self.idle_pair and service == 'order':
             options.extend(self.data['background_order_flags'])
+            if self.experiment in COMPAT_PAIRS:
+                options.append('--mall.order.kafka.compatibility-workers=' + str(self.data['compatibility_workers']))
         if self.experiment in (*FETCH_PAIRS, *PAYMENT_PAIRS) and service == 'coupon':
             options.extend(self.data['coupon_flags'])
             if self.experiment in INDEX_PAIRS:
@@ -387,6 +425,8 @@ class EventTrial(WalletCapacityCheckout):
 
     def launch(self):
         super().launch()
+        if self.experiment in SHARE_PAIRS:
+            self.check_affinity()
         if self.experiment == JIT_PAIR:
             self.data['observed_compilation'] = verify_running_compilers(self.apps, self.arm == 'tiered')
         if self.idle_pair:
@@ -395,17 +435,18 @@ class EventTrial(WalletCapacityCheckout):
                 def snapshot():
                     return coupon_polls(lab.fetch(self.ports['coupon'], 'prometheus'))
                 coupon_before, started = snapshot(), time.monotonic()
-            before, start = cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus')), time.monotonic()
+            workers = self.data.get('compatibility_workers', 8)
+            before, start = cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus'), workers), time.monotonic()
             time.sleep(4)
             self.check_apps()
-            after = cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus'))
+            after = cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus'), workers)
             elapsed = time.monotonic() - start
             if self.experiment in FETCH_PAIRS:
                 coupon_after = snapshot()
                 require(coupon_before.keys() == coupon_after.keys(), 'Changed idle coupon consumers')
                 counts = coupon_activity({k: v - coupon_before[k] for k, v in coupon_after.items()})
                 self.data.update(idle_coupon_polls=counts, coupon_idle_seconds=round(time.monotonic() - started, 3))
-            self.data.update(idle_consumers=cloud_background.idle(before, after, elapsed),
+            self.data.update(idle_consumers=cloud_background.idle(before, after, elapsed, workers),
                              empty_offsets=cloud_background.observe_offsets(self.name))
             self.save()
 
@@ -428,7 +469,7 @@ class EventTrial(WalletCapacityCheckout):
                       ack_rows=counter(payload, 'mall_order_outbox_ack_rows'))
         if self.idle_pair:
             self.fetch_times.append(time.monotonic())
-            values.update(cloud_background.counters(payload))
+            values.update(cloud_background.counters(payload, self.data.get('compatibility_workers', 8)))
         if self.experiment in OBSERVED_PAIRS:
             require(lab.value(payload, 'mall_order_outbox_created_reuse_enabled') == int(self.data['reuse_created']),
                     'Unexpected created-event protection setting')
@@ -517,7 +558,9 @@ class EventTrial(WalletCapacityCheckout):
         if self.idle_pair:
             require(len(self.fetch_times) == 2 and self.fetch_times[1] > self.fetch_times[0], 'Incomplete consumer interval')
             row['consumer_seconds'] = round(self.fetch_times[1] - self.fetch_times[0], 3)
-            row['consumer_activity'] = cloud_background.stage(row)
+            row['consumer_activity'] = cloud_background.stage(row, self.data.get('compatibility_workers', 8))
+        if self.experiment in SHARE_PAIRS:
+            self.check_affinity()
         return row
 
 

@@ -48,6 +48,7 @@ public class SeckillOrderConsumer {
 
     @KafkaListener(topics = CommonConstant.MQ_TOPIC_SECKILL,
             groupId = CommonConstant.MQ_GROUP_SECKILL_ORDER,
+            concurrency = "${mall.order.kafka.compatibility-workers:${spring.kafka.listener.concurrency:1}}",
             containerFactory = "seckillBatchListenerContainerFactory",
             properties = {"max.poll.records=${mall.order.kafka.max-poll-records:256}",
                     "fetch.min.bytes=${mall.order.kafka.fetch-min-bytes:32768}",
@@ -58,6 +59,7 @@ public class SeckillOrderConsumer {
     }
 
     @KafkaListener(topics = CommonConstant.MQ_TOPIC_DURABLE_ORDER, groupId = "#{@purchaseGroups.orders()}",
+            concurrency = "${mall.order.kafka.compatibility-workers:${spring.kafka.listener.concurrency:1}}",
             containerFactory = "seckillBatchListenerContainerFactory",
             properties = {"max.poll.records=${mall.order.kafka.max-poll-records:256}",
                     "fetch.min.bytes=${mall.order.kafka.durable-fetch-min-bytes:16384}",

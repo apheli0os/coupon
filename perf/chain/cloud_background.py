@@ -40,8 +40,12 @@ def observe_offsets(name, expected_orders=None):
     return offsets(raw, expected_orders)
 
 
-def counters(payload):
-    return group_counters(payload, GROUPS, [1] * 8)
+def counters(payload, compatibility=8):
+    require(compatibility in (1, 8), 'Unexpected compatibility worker count')
+    if compatibility == 8:
+        return group_counters(payload, GROUPS, [1] * 8)
+    return (group_counters(payload, {k: GROUPS[k] for k in ('legacy', 'sql')}, [8])
+            | group_counters(payload, {'current': GROUPS['current']}, [1] * 8))
 
 
 def group_counters(payload, groups, layout):
@@ -69,24 +73,25 @@ def group_counters(payload, groups, layout):
     return readings
 
 
-def activity(delta, groups=GROUPS, concurrency=8):
+def activity(delta, groups=GROUPS, concurrency=8, compatibility=None):
     totals = {}
     for kind in groups:
         series = [count for name, count in delta.items() if name.startswith(f'consumer_{kind}_fetch_')]
-        require(len(series) == concurrency and min(series) >= 0, 'Changed consumer identities or reset counters')
+        expected = compatibility if compatibility is not None and kind in ('legacy', 'sql') else concurrency
+        require(len(series) == expected and min(series) >= 0, 'Changed consumer identities or reset counters')
         totals[kind] = dict(fetch=sum(series))
     return totals
 
 
-def idle(before, after, seconds):
+def idle(before, after, seconds, compatibility=8):
     require(before.keys() == after.keys() and seconds >= 4, 'Unstable idle consumer observation')
-    totals = activity({key: after[key] - count for key, count in before.items()})
+    totals = activity({key: after[key] - count for key, count in before.items()}, compatibility=compatibility)
     require(all(group['fetch'] > 0 for group in totals.values()), 'Expected live polling consumers')
     return dict(seconds=round(seconds, 3), activity=totals)
 
 
-def stage(row):
-    totals = activity(row['delta'])
+def stage(row, compatibility=8):
+    totals = activity(row['delta'], compatibility=compatibility)
     if row['kind'] == 'probe':
         require(all(group['fetch'] > 0 for group in totals.values()), 'Missing consumer fetch activity')
     return totals

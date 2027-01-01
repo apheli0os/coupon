@@ -36,12 +36,13 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(2, sum(option.endswith('min-bytes=1') for option in background.settings(True)))
 
     @staticmethod
-    def payload():
+    def payload(compatibility=8):
         lines = []
         for group in background.GROUPS.values():
-            for index in range(8):
+            workers = 8 if group == background.GROUPS['current'] else compatibility
+            for index in range(workers):
                 tags = 'client_id="consumer-' + group + '-' + str(index) + '",'
-                lines.append('kafka_consumer_coordinator_assigned_partitions{' + tags + '} 1')
+                lines.append('kafka_consumer_coordinator_assigned_partitions{' + tags + '} ' + str(8 // workers))
                 lines.append('kafka_consumer_fetch_manager_fetch_total{' + tags + '} 25.0')
                 lines.append('kafka_consumer_fetch_manager_records_consumed_total{' + tags + '} 0')
                 lines.append('kafka_consumer_fetch_manager_records_consumed_total{' + tags + 'topic="orders"} 300')
@@ -59,6 +60,22 @@ class BackgroundTests(unittest.TestCase):
                     raw.replace('fetch_total', 'fetch_rate', 1)):
             with self.assertRaises(RuntimeError):
                 background.counters(bad)
+
+    def test_single_compatibility_reader_owns_all_partitions_but_live_group_stays_split(self):
+        raw = self.payload(1)
+        before = background.counters(raw, 1)
+        self.assertEqual(10, len(before))
+        after = {k: v + 3 for k, v in before.items()}
+        observed = background.idle(before, after, 4.1, 1)['activity']
+        self.assertEqual(dict(legacy=dict(fetch=3), sql=dict(fetch=3), current=dict(fetch=24)), observed)
+        self.assertEqual(observed, background.stage(dict(kind='probe', delta=dict.fromkeys(before, 3)), 1))
+        for broken in (self.payload(), raw.replace('} 8', '} 7', 1), raw.replace('} 1', '} 8', 1)):
+            with self.assertRaises(RuntimeError):
+                background.counters(broken, 1)
+        with self.assertRaises(RuntimeError):
+            background.counters(raw)
+        with self.assertRaises(RuntimeError):
+            background.stage(dict(kind='probe', delta=before))
 
     def test_idle_interval_requires_empty_topics_and_stable_consumer_identities(self):
         before = background.counters(self.payload())
