@@ -1223,11 +1223,13 @@ test('bounded catchup still yields at 16 under high inflight and preserves 100ms
   const windowEnd = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
     write(true);
     return accepted(user);
-  }, () => endClock, async delay => {
-    endClock += endClock >= 29990 ? 15 : delay;
-  }, async due => { endClock = due; }, true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
+  }, () => endClock, async delay => { endClock += delay; }, async due => {
+    endClock = due >= 29999.75 ? 30000 : due;
+  }, true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
   assert.equal(windowEnd.stop, 'scheduler');
   assert.equal(windowEnd.stop_at.reason, 'window_end');
+  assert.equal(windowEnd.stop_at.remaining, 1);
+  assert.equal(windowEnd.samples.length, 119999);
   assert.equal(windowEnd.writes.catchup.yields, windowEnd.writes.boundary.responseTurns);
   assert.ok(windowEnd.samples.every(sample => sample[1] < 30000));
 });

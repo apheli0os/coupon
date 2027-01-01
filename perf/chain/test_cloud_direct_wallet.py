@@ -327,8 +327,8 @@ class DirectWalletTest(unittest.TestCase):
                 plan = trial.wallet_plan(False, False)
                 fixed = suite in trial.commit_clock.TARGET
                 if fixed:
-                    expected_fixed = (('warmup', 10, 30), ('ready', 100, 15),
-                                      *(('primer', 1000, 30),) if suite in trial.commit_clock.CATCHUP else (),
+                    primer = (('primer', 1000, 30),) if suite in trial.commit_clock.CATCHUP else ()
+                    expected_fixed = (('warmup', 10, 30), ('ready', 100, 15), *primer,
                                       ('probe', 4000, 30), ('steady', 4000, 60))
                     self.assertEqual(expected_fixed, plan)
                 elif suite in trial.commit_clock.SUITES:
