@@ -154,8 +154,11 @@ Lua 只给本次首次分配的返回值加 `NEW:` 前缀，Redis 存储的原�
 | `component-cancel` | 独立取消与返库 | 三笔原单，一笔支付，另两笔在关活动前后分别取消，核验销量、可售量和关后归还凭据 |
 | `component-recovery` | 已扣款但待入账的消息恢复 | 比较每轮处理 1 页与 4 页，并执行中断后入账验证 |
 | `component-wallet-trade` | 带网关领取新券、抢购、试算、绑券、支付、查询商户结果 | 逐单核对扣款、入账、核销、活动关闭和剩余商品。未付订单等到自然超时后再核验库存释放和解锁 |
+| `component-wallet-p0` | 同提交四组并行独立托管矩阵：旧策略 1 分区对照与 P0 新策略 1、4、8 分区受保护新券交易阶梯 | 复用 `redis-kafka-durable` 路由、同持久化与同阶梯，核验订单与秒杀实际分区数、消费组分配、每条订单回执分区归属、网关拒绝分类、支付保护、通知、到账及未付自然到期返库 |
 
 带保护阶梯先做单笔和每秒 5 人的预热，再从每秒 10 人起倍增，每档 30 秒，最多每秒 320 人、512 人在途。首个不可持续档停发，按原键补查的成交单独记录。只有付款、商户入账、核销、库存和客户端回执均通过校验的完整档位才可用于报告。单机多进程和同机三副本不能证明跨主机容灾。
+
+`component-wallet-p0` 仅以手动工作流触发，矩阵并行度为 4，单组超时 35 分钟，不改动默认分区配置，原有 `component-wallet-trade` 继续作为单分区旧策略入口独立可用。对照组保持 `--mall.gateway.payment-priority.mode=off` 与 `--mall.gateway.adaptive.kafka.sales-policy=enforce`，不传 `CHECKOUT_FAST_ORDER_RECHECK`；1、4、8 分区实验组启用 `--mall.gateway.payment-priority.mode=enforce`、`--mall.gateway.adaptive.kafka.sales-policy=observe` 并向驱动显式传入 `CHECKOUT_FAST_ORDER_RECHECK=true`。四组均在网关、订单、秒杀和券服务保持同等扣款并发硬上限、订单积压保护、单活动隔离与持久化。每档单独核验 `mall_order_kafka_durable_activity_partitions`、`mall_seckill_kafka_durable_activity_partitions`、消费组分区分配与 `seckill_kafka_durable_record` 的 Kafka 分区、槽位和库存桶归属，并记录网关各路由拒绝分类、订单与销量积压观测、`mall_gateway_payment_reserve_used_total` 测前测后差值（缺失时明确标注为 `missing`，差值为 0 仅表示未触发而不计作保护已触发）、发券/建单/入账通知以及未付订单自然到期后的返库与买家结果核账。
 
 带券阶梯用独立的每轮临时报价密钥，只提供给秒杀和券服务。密钥不进入驱动或报告。启用订单首次等候、指定券试算、锁券合并读取、限额合并检查和商户合批。支付前仍按原订单、买家、券号和实付金额校验。Redis 使用 AOF always，独立建单实验使用 AOF everysec，二者不可直接相除计算收益。
 

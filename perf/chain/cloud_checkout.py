@@ -49,6 +49,7 @@ LAYOUT_RUNS = {'layout-base': (1, 1), 'layout-orders': (8, 1), 'layout-coupons':
 STACKED_RUNS = {'layout-both-quota': (8, 8), 'layout-both-all': (8, 8)}
 ALL_LAYOUT_RUNS = LAYOUT_RUNS | STACKED_RUNS
 PRIORITY_RUNS = {'priority-control': 'shadow', 'priority-on': 'enforce'}
+PRIORITY_MODES = {'off': 0, 'shadow': -1, 'enforce': 1}
 EFFICIENCY_RUNS = {'efficiency-control': 8, 'efficiency-workers': 2}
 PAIRED_STACKS = (*PRIORITY_RUNS, *EFFICIENCY_RUNS)
 EIGHT_LANE_RUNS = (*PAIRED_STACKS, 'creation-pair')
@@ -205,6 +206,13 @@ def layout_buckets(mode, lanes):
     return buckets
 
 
+def activity_buckets(mode, lanes, redis_issuance=False):
+    if redis_issuance:
+        require(mode == 'smoke' and lanes in (1, 4, 8), 'Inconsistent Redis wallet layout')
+        return 1
+    return layout_buckets(mode, lanes)
+
+
 def outbox_wake_delay_ms(mode):
     return 100 if mode in OUTBOX_COALESCE_RUNS else 0
 
@@ -317,7 +325,8 @@ def sample_routes(payload, seconds):
 
 
 def priority_counters(payload, mode):
-    expected = {'shadow': -1, 'enforce': 1}.get(PRIORITY_RUNS.get(mode), 0)
+    setting = PRIORITY_RUNS.get(mode, mode if mode in PRIORITY_MODES else 'off')
+    expected = PRIORITY_MODES[setting]
     require(value(payload, 'mall_gateway_payment_priority_mode') == expected, 'Unexpected payment priority mode')
     if not expected:
         return {}
@@ -543,7 +552,8 @@ class Runner:
         self.name = 'checkout-' + secrets.token_hex(6)
         self.password = secrets.token_hex(24)
         self.data = dict(revision=os.environ['GITHUB_SHA'], cpus=os.cpu_count(), machine=platform.machine(),
-                         mode='redis-kafka-durable', partitions=lanes, buckets=layout_buckets(mode, lanes),
+                         mode='redis-kafka-durable', partitions=lanes,
+                         buckets=activity_buckets(mode, lanes, self.redis_issuance),
                          stages=[], passed=False)
         self.lanes = lanes
         cpus = sorted(os.sched_getaffinity(0))
@@ -826,7 +836,8 @@ class Runner:
         counts.update(identity_counters(gateway, self.data['workload']))
         counts.update(pressure_counters(gateway))
         counts.update(result_counters(gateway))
-        counts.update(priority_counters(gateway, self.gateway_mode))
+        priority_mode = self.data.get('payment_priority', self.gateway_mode)
+        counts.update(priority_counters(gateway, priority_mode))
         for route in ('seckill-buy', 'seckill-read', 'coupon-claim', 'order-confirmed-pay'):
             for reason in ('concurrency', 'backlog'):
                 val = value(gateway, 'mall_gateway_adaptive_rejected_total', f'route="{route}"', f'reason="{reason}"')
@@ -1856,6 +1867,49 @@ def publish_summary(data):
             lines.append(f"| {pair['rate']} | {pair['seconds']} | {a['client_paid']} | {b['client_paid']} | "
                          f"{pair['pay_rejection_delta']} | {b['intake_rejected']} | {a['eligible'] and b['eligible']} |")
         lines.append('Parallel claim and buy requests can both be rejected for the same buyer. Zero intake decisions cannot establish a policy effect.')
+    if any(row.get('partition_evidence') or row.get('gateway_evidence') for row in data['stages']):
+        lines += ['', '### Partition, gateway protection, and notification evidence', '',
+                  f"Arm `{data.get('arm', 'control')}`, partitions `{data.get('partitions')}`, "
+                  f"payment priority `{data.get('payment_priority')}`, sales policy `{data.get('sales_policy', 'enforce')}`, "
+                  f"fast order recheck `{data.get('fast_order_recheck', False)}`.", '',
+                  '| Stage | Observed partitions | Verified records | Buy conc | Buy backlog | Buy activity | Claim conc | Pay conc | Intake shed | Reserve used | Min intake % | Order overdue | Sales overdue | Order sig/to | Coupon notif/to |',
+                  '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | --- | --- |']
+        for stage in data['stages']:
+            part = stage.get('partition_evidence') or {}
+            gw = stage.get('gateway_evidence') or {}
+            notif = stage.get('notification_evidence') or {}
+            rej = gw.get('rejections') or {}
+            blocks = gw.get('backlog_blocks') or {}
+            prot = gw.get('payment_protection') or {}
+            sat = gw.get('saturation') or {}
+            order_notif = notif.get('order') or {}
+            coupon_notif = notif.get('coupon') or {}
+            observed_parts = ','.join(map(str, part.get('observed_partitions', []))) or 'n/a'
+            order_sig = f"{order_notif.get('signalled', 'n/a')}/{order_notif.get('timeout', 'n/a')}" if order_notif else 'n/a'
+            coupon_sig = f"{coupon_notif.get('notified', 'n/a')}/{coupon_notif.get('timeout', 'n/a')}" if coupon_notif else 'n/a'
+            reserve_status = prot.get('payment_reserve_status')
+            if reserve_status == 'missing':
+                reserve_cell = 'missing'
+            elif reserve_status is not None:
+                reserve_cell = str(prot.get('payment_reserve_used_delta'))
+            else:
+                reserve_cell = 'n/a'
+            lines.append(
+                f"| {stage['kind']} {stage['rate']} | {observed_parts} | {part.get('verified_records', 'n/a')} | "
+                f"{rej.get('seckill-buy', {}).get('concurrency', 'n/a')} | "
+                f"{rej.get('seckill-buy', {}).get('backlog', 'n/a')} | "
+                f"{sat.get('seckill-buy_activity', 'n/a')} | "
+                f"{rej.get('coupon-claim', {}).get('concurrency', 'n/a')} | "
+                f"{rej.get('order-confirmed-pay', {}).get('concurrency', 'n/a')} | "
+                f"{prot.get('intake_shed_total', 'n/a')} | "
+                f"{reserve_cell} | "
+                f"{prot.get('min_intake_percent', 'n/a')} | "
+                f"{blocks.get('order_overdue', 'n/a')} | "
+                f"{blocks.get('sales_overdue', 'n/a')} | "
+                f"{order_sig} | {coupon_sig} |"
+            )
+        if data.get('experiment') == 'component-wallet-p0':
+            lines.append('Reserve used reports the per-stage delta of mall_gateway_payment_reserve_used_total; 0 means not triggered and missing means unreported.')
     if 'highest_clean_input' in data:
         lines += ['', f"Highest qualified input {data['highest_clean_input']}. "
                   f"Repeated at both durations {data.get('highest_repeated_input') or 'none'}. "

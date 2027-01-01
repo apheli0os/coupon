@@ -13,7 +13,7 @@ from cloud_checkout import ORDER_DRAIN_MS, refusing_traffic, RESULT_FAILURES, re
 from cloud_checkout import PAGE_RUNS, verify_page_observations, boot_plan, drain_ready, PAIRED_STACKS
 from cloud_checkout import EFFICIENCY_RUNS, efficiency_options, order_assignment, verify_delivery_pair
 from cloud_checkout import LAB_PORTS, listener_ports, check_lab_ports, BLOCK_CAUSES, GATE_ROUTES, pressure_counters, sample_routes
-from cloud_checkout import LAYOUT_RUNS, STACKED_RUNS, layout_buckets, outbox_wake_delay_ms, preparation_rate, pricing_flags, verify_posting_pair
+from cloud_checkout import LAYOUT_RUNS, STACKED_RUNS, activity_buckets, layout_buckets, outbox_wake_delay_ms, preparation_rate, pricing_flags, verify_posting_pair
 from cloud_checkout import record_checks, gateway_flags, identity_counters, verify_gateway_observation
 from cloud_checkout import capture_percent, capture_totals_match, repeated_input
 from cloud_checkout import evaluate_goal, first_identity, order_members, replica_evidence, replica_flags
@@ -696,3 +696,34 @@ class CloudCheckoutTest(unittest.TestCase):
         stats = profile.statement_snapshot(lambda _: rows)
         self.assertNotIn('unknown-value', str(stats))
         self.assertEqual(1, profile.statement_delta({}, stats)['mall_coupon:UPDATE:coupon_template']['mean_ms'])
+
+    def test_redis_wallet_activity_buckets_allow_one_four_and_eight_lanes_with_single_bucket(self):
+        for lanes in (1, 4, 8):
+            self.assertEqual(1, activity_buckets('smoke', lanes, True))
+        for mode, lanes in (('smoke', 2), ('smoke', 3), ('smoke', 16), ('target', 4), ('capacity', 8)):
+            with self.assertRaises(RuntimeError):
+                activity_buckets(mode, lanes, True)
+        self.assertEqual(8, activity_buckets('target', 8, False))
+        with self.assertRaises(RuntimeError):
+            activity_buckets('smoke', 4, False)
+
+    def test_four_lane_receipts_and_direct_priority_modes_are_verified(self):
+        receipts = [(i, i + 100, i + 900, (5 + i % 4) % 8, i, '1:1:1') for i in range(8)]
+        def valid(rows):
+            return match_receipts([tuple(map(str, row)) for row in rows], rows, 8, 0, 4)
+        self.assertTrue(valid(receipts))
+        self.assertFalse(valid(receipts[:-1] + [(7, 107, 907, 5, 7, '1:1:1')]))
+        self.assertFalse(valid(receipts[:-1] + [(7, 107, 907, 0, 3, '1:1:1')]))
+        self.assertEqual({}, priority_counters('mall_gateway_payment_priority_mode 0.0', 'off'))
+        enforced = '\n'.join([
+            'mall_gateway_payment_priority_mode 1.0',
+            'mall_gateway_payment_intake_percent 75.0',
+            'mall_gateway_adaptive_rejected_total{reason="payment_pressure",route="seckill-buy"} 3',
+            'mall_gateway_adaptive_would_reject_total{scope="payment_pressure",route="seckill-buy"} 0',
+            'mall_gateway_adaptive_rejected_total{reason="payment_pressure",route="coupon-claim"} 1',
+            'mall_gateway_adaptive_would_reject_total{scope="payment_pressure",route="coupon-claim"} 0',
+        ])
+        counts = priority_counters(enforced, 'enforce')
+        self.assertEqual(3, counts['seckill-buy_priority_shed'])
+        self.assertEqual(1, counts['coupon-claim_priority_shed'])
+        self.assertEqual(0, counts['seckill-buy_priority_observed'])

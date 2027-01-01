@@ -30,16 +30,25 @@ import java.util.List;
 import java.util.Set;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -49,7 +58,7 @@ class KafkaBacklogGuardTest {
     private static final String SALES = "seckill-sold-counter-group";
     private static final String CREATED = "seckill-created-v2";
     private static final String LEGACY_CREATED = "seckill-order-created-topic";
-    private final Map<String, ConsumerGroupDescription> owners = new HashMap<>();
+    private final Map<String, ConsumerGroupDescription> owners = new ConcurrentHashMap<>();
     private final AtomicLong confirmed = new AtomicLong(10);
     private final AtomicLong peerOrders = new AtomicLong(10);
     private final AtomicLong peerSales = new AtomicLong(10);
@@ -514,6 +523,414 @@ class KafkaBacklogGuardTest {
         guard.refresh();
         assertFalse(guard.admitting());
         guard.close();
+    }
+
+    @Test
+    void springSalesPolicyDefaultsToEnforceAndInvalidOrSecondClientFailureCleansUp() {
+        Constructor<?> autowired = null;
+        for (Constructor<?> constructor : KafkaBacklogGuard.class.getDeclaredConstructors()) {
+            if (constructor.isAnnotationPresent(Autowired.class)) {
+                autowired = constructor;
+            }
+        }
+        assertTrue(autowired != null);
+        Value salesValue = autowired.getParameters()[11].getAnnotation(Value.class);
+        assertEquals("${mall.gateway.adaptive.kafka.sales-policy:enforce}", salesValue.value());
+
+        try (var factory = mockStatic(Admin.class)) {
+            assertThrows(IllegalArgumentException.class, () -> new KafkaBacklogGuard("localhost:1", SQL, ORDERS,
+                    Duration.ofMillis(750), Duration.ofSeconds(10), "sql-durable", false, metrics,
+                    "progressive", Duration.ofSeconds(3), 50, "bypass"));
+            factory.verifyNoInteractions();
+        }
+
+        Admin firstClient = mock(Admin.class);
+        try (var factory = mockStatic(Admin.class)) {
+            factory.when(() -> Admin.create(anyMap()))
+                    .thenReturn(firstClient)
+                    .thenThrow(new IllegalStateException("sales admin failed"));
+            assertThrows(IllegalStateException.class, () -> new KafkaBacklogGuard("localhost:1", SQL, ORDERS,
+                    Duration.ofMillis(750), Duration.ofSeconds(10), "sql-durable", false, metrics,
+                    "progressive", Duration.ofSeconds(3), 50, "observe"));
+        }
+        verify(firstClient).close(Duration.ofSeconds(1));
+    }
+
+    @Test
+    void observeSalesPolicyAdmitsHealthyOrdersAcrossSalesLagCoverageLossMissingGroupAndQueryFailure() {
+        Admin orderAdmin = mock(Admin.class);
+        Admin salesAdmin = mock(Admin.class);
+        stubStageBroker(orderAdmin, SQL, ORDERS, committed, 0);
+        stubStageBroker(salesAdmin, CREATED, SALES, confirmed, 0, 1);
+        committed.set(10);
+        confirmed.set(4);
+        var guard = observeGuard(orderAdmin, salesAdmin, "progressive", Duration.ofSeconds(10));
+        try {
+            assertEquals(1.0, metrics.get("mall.gateway.adaptive.kafka.sales.policy").tag("mode", "observe").gauge().value());
+            refreshThreeTimes(guard);
+            awaitSalesIdle(guard);
+            assertTrue(guard.admitting());
+            assertEquals(1.0, value("covered", SALES));
+            assertEquals(0.0, value("ready", SALES));
+            assertEquals(12.0, value("lag", SALES));
+            assertEquals(0.0, metrics.get("mall.gateway.adaptive.kafka.blocked").tag("reason", "sales_overdue").counter().count());
+
+            owners.put(SALES, membership(SALES, CREATED, ConsumerGroupState.EMPTY));
+            guard.refresh();
+            awaitSalesIdle(guard);
+            assertTrue(guard.admitting());
+            assertEquals(0.0, value("covered", SALES));
+            assertEquals(0.0, value("ready", SALES));
+            assertEquals(0.0, metrics.get("mall.gateway.adaptive.kafka.blocked").tag("reason", "sales_uncovered").counter().count());
+
+            owners.put(SALES, membership(SALES, CREATED, ConsumerGroupState.STABLE, 0));
+            guard.refresh();
+            awaitSalesIdle(guard);
+            assertTrue(guard.admitting());
+            assertEquals(0.0, value("covered", SALES));
+            assertEquals(0.0, value("ready", SALES));
+
+            owners.remove(SALES);
+            guard.refresh();
+            awaitSalesIdle(guard);
+            assertTrue(guard.admitting());
+            assertEquals(-1.0, value("lag", SALES));
+            assertEquals(0.0, value("covered", SALES));
+            assertEquals(1.0, salesErrors());
+
+            when(salesAdmin.describeTopics(List.of(CREATED))).thenThrow(new IllegalStateException("sales broker down"));
+            guard.refresh();
+            awaitSalesIdle(guard);
+            assertTrue(guard.admitting());
+            assertEquals(-1.0, value("lag", SALES));
+            assertEquals(2.0, salesErrors());
+            assertEquals(0.0, metrics.get("mall.gateway.adaptive.kafka.sample.errors").counter().count());
+
+            var emptySales = mock(DescribeTopicsResult.class);
+            when(emptySales.topicNameValues()).thenReturn(Map.of(CREATED,
+                    KafkaFuture.completedFuture(new TopicDescription(CREATED, false, List.of()))));
+            when(salesAdmin.describeTopics(List.of(CREATED))).thenReturn(emptySales);
+            guard.refresh();
+            awaitSalesIdle(guard);
+            assertTrue(guard.admitting());
+            assertEquals(-1.0, value("lag", SALES));
+            assertEquals(3.0, salesErrors());
+
+            stubStageBroker(salesAdmin, CREATED, SALES, confirmed, 0, 1);
+            confirmed.set(10);
+            guard.refresh();
+            awaitSalesIdle(guard);
+            assertTrue(guard.admitting());
+            assertEquals(1.0, value("covered", SALES));
+            assertEquals(1.0, value("ready", SALES));
+            assertEquals(0.0, value("lag", SALES));
+
+            verify(orderAdmin, never()).describeTopics(List.of(CREATED));
+            verify(orderAdmin, never()).describeTopics(List.of(SQL, CREATED));
+            verify(salesAdmin, never()).describeTopics(List.of(SQL));
+        } finally {
+            guard.close();
+        }
+        verify(orderAdmin).close(Duration.ofSeconds(1));
+        verify(salesAdmin).close(Duration.ofSeconds(1));
+    }
+
+    @Test
+    void observeSalesPolicyRunsOffOrderThreadBoundsInFlightWorkAndInterruptsOnClose() throws Exception {
+        Admin orderAdmin = mock(Admin.class);
+        Admin salesAdmin = mock(Admin.class);
+        stubStageBroker(orderAdmin, SQL, ORDERS, committed, 0);
+        stubStageBroker(salesAdmin, CREATED, SALES, confirmed, 0, 1);
+        committed.set(10);
+        var entered = new CountDownLatch(1);
+        var salesThread = new AtomicReference<String>();
+        var salesCalls = new AtomicInteger();
+        var stalled = new org.apache.kafka.common.internals.KafkaFutureImpl<TopicDescription>();
+        var stalledResult = mock(DescribeTopicsResult.class);
+        when(stalledResult.topicNameValues()).thenReturn(Map.of(CREATED, stalled));
+        when(salesAdmin.describeTopics(List.of(CREATED))).thenAnswer(call -> {
+            salesThread.set(Thread.currentThread().getName());
+            salesCalls.incrementAndGet();
+            entered.countDown();
+            return stalledResult;
+        });
+
+        var guard = observeGuard(orderAdmin, salesAdmin, "progressive", Duration.ofSeconds(10));
+        refreshThreeTimes(guard);
+        assertTrue(guard.admitting());
+        assertTrue(entered.await(2, TimeUnit.SECONDS));
+        assertNotEquals(Thread.currentThread().getName(), salesThread.get());
+        assertEquals("kafka-sales-observer", salesThread.get());
+        assertEquals(1, salesCalls.get());
+
+        guard.close();
+        awaitSalesIdle(guard);
+        assertEquals(1.0, salesErrors());
+        guard.refresh();
+        assertEquals(1, salesCalls.get());
+        verify(orderAdmin).close(Duration.ofSeconds(1));
+        verify(salesAdmin).close(Duration.ofSeconds(1));
+    }
+
+    @Test
+    void observeSalesPolicyMarksSalesUnknownOnExpirationAndTimeoutWithoutAffectingOrders() throws Exception {
+        Admin orderAdmin = mock(Admin.class);
+        Admin salesAdmin = mock(Admin.class);
+        stubStageBroker(orderAdmin, SQL, ORDERS, committed, 0);
+        stubStageBroker(salesAdmin, CREATED, SALES, confirmed, 0, 1);
+        committed.set(10);
+        confirmed.set(10);
+        var guard = observeGuard(orderAdmin, salesAdmin, "progressive", Duration.ofSeconds(10));
+        try {
+            refreshThreeTimes(guard);
+            awaitSalesIdle(guard);
+            assertTrue(guard.admitting());
+            assertEquals(1.0, value("covered", SALES));
+            assertEquals(1.0, value("ready", SALES));
+            assertEquals(0.0, value("lag", SALES));
+
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var salesTopicResult = salesAdmin.describeTopics(List.of(CREATED));
+            when(salesAdmin.describeTopics(List.of(CREATED))).thenAnswer(call -> {
+                entered.countDown();
+                release.await(2, TimeUnit.SECONDS);
+                return salesTopicResult;
+            });
+            guard.refresh();
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            for (int i = 0; i < 3; i++) {
+                clock.add(Duration.ofSeconds(4));
+                guard.refresh();
+                assertTrue(guard.admitting());
+            }
+            assertEquals(0.0, value("covered", SALES));
+            assertEquals(0.0, value("ready", SALES));
+            assertEquals(-1.0, value("lag", SALES));
+            release.countDown();
+            awaitSalesIdle(guard);
+            assertEquals(0.0, value("ready", SALES));
+            assertEquals(-1.0, value("lag", SALES));
+            assertEquals(1.0, salesErrors());
+        } finally {
+            guard.close();
+        }
+
+        SimpleMeterRegistry timeoutMetrics = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock);
+        Admin fastOrderAdmin = mock(Admin.class);
+        Admin slowSalesAdmin = mock(Admin.class);
+        stubStageBroker(fastOrderAdmin, SQL, ORDERS, committed, 0);
+        stubStageBroker(slowSalesAdmin, CREATED, SALES, confirmed, 0, 1);
+        var stalled = new org.apache.kafka.common.internals.KafkaFutureImpl<TopicDescription>();
+        var stalledResult = mock(DescribeTopicsResult.class);
+        when(stalledResult.topicNameValues()).thenReturn(Map.of(CREATED, stalled));
+        when(slowSalesAdmin.describeTopics(List.of(CREATED))).thenReturn(stalledResult);
+        KafkaBacklogGuard timeoutGuard;
+        try (var factory = mockStatic(Admin.class)) {
+            factory.when(() -> Admin.create(anyMap())).thenReturn(fastOrderAdmin, slowSalesAdmin);
+            timeoutGuard = new KafkaBacklogGuard("localhost:1", SQL, ORDERS, Duration.ofMillis(20),
+                    Duration.ofMillis(40), "sql-durable", false, timeoutMetrics,
+                    "progressive", Duration.ofSeconds(3), 50, "observe");
+        }
+        try {
+            refreshThreeTimes(timeoutGuard);
+            assertTrue(timeoutGuard.admitting());
+            awaitSalesIdle(timeoutGuard);
+            assertEquals(0.0, timeoutMetrics.get("mall.gateway.delivery.covered").tag("group", SALES).gauge().value());
+            assertEquals(0.0, timeoutMetrics.get("mall.gateway.delivery.ready").tag("group", SALES).gauge().value());
+            assertEquals(-1.0, timeoutMetrics.get("mall.gateway.delivery.lag").tag("group", SALES).gauge().value());
+            assertEquals(1.0, timeoutMetrics.get("mall.gateway.delivery.sample.errors")
+                    .tag("stage", "sales").tag("group", SALES).counter().count());
+            stubStageBroker(slowSalesAdmin, CREATED, SALES, confirmed, 0, 1);
+            timeoutGuard.refresh();
+            awaitSalesIdle(timeoutGuard);
+            assertEquals(1.0, timeoutMetrics.get("mall.gateway.delivery.covered").tag("group", SALES).gauge().value());
+            assertEquals(1.0, timeoutMetrics.get("mall.gateway.delivery.ready").tag("group", SALES).gauge().value());
+            assertEquals(0.0, timeoutMetrics.get("mall.gateway.delivery.lag").tag("group", SALES).gauge().value());
+        } finally {
+            timeoutGuard.close();
+            timeoutMetrics.close();
+        }
+    }
+
+    @Test
+    void observeSalesPolicyStillProtectsOrderBacklogCoverageStalenessErrorsAndRecovers() {
+        Admin orderAdmin = mock(Admin.class);
+        Admin salesAdmin = mock(Admin.class);
+        stubStageBroker(orderAdmin, SQL, ORDERS, committed, 0);
+        stubStageBroker(salesAdmin, CREATED, SALES, confirmed, 0, 1);
+        committed.set(10);
+        confirmed.set(10);
+        hardBoundary = 3;
+        var guard = observeGuard(orderAdmin, salesAdmin, "progressive", Duration.ofSeconds(10));
+        try {
+            refreshThreeTimes(guard);
+            awaitSalesIdle(guard);
+            assertTrue(guard.admitting());
+
+            committed.set(6);
+            guard.refresh();
+            assertEquals(50.0, metrics.get("mall.gateway.adaptive.kafka.candidate.qps").gauge().value());
+            assertTrue(guard.admitting());
+            guard.refresh();
+            assertEquals(25.0, metrics.get("mall.gateway.adaptive.kafka.candidate.qps").gauge().value());
+            committed.set(7);
+            confirmed.set(4);
+            guard.refresh();
+            assertEquals(50.0, metrics.get("mall.gateway.adaptive.kafka.candidate.qps").gauge().value());
+
+            committed.set(4);
+            hardBoundary = 5;
+            guard.refresh();
+            assertFalse(guard.admitting());
+            assertEquals(0.0, metrics.get("mall.gateway.adaptive.kafka.candidate.qps").gauge().value());
+
+            committed.set(10);
+            guard.refresh();
+            assertEquals(25.0, metrics.get("mall.gateway.adaptive.kafka.candidate.qps").gauge().value());
+            guard.refresh();
+            assertEquals(50.0, metrics.get("mall.gateway.adaptive.kafka.candidate.qps").gauge().value());
+            guard.refresh();
+            assertTrue(guard.admitting());
+            assertEquals(-1.0, metrics.get("mall.gateway.adaptive.kafka.candidate.qps").gauge().value());
+
+            owners.put(ORDERS, membership(ORDERS, SQL, ConsumerGroupState.EMPTY));
+            guard.refresh();
+            assertFalse(guard.admitting());
+            assertEquals(1.0, metrics.get("mall.gateway.adaptive.kafka.blocked").tag("reason", "order_uncovered").counter().count());
+            owners.put(ORDERS, membership(ORDERS, SQL, ConsumerGroupState.STABLE, 0));
+            guard.refresh();
+            guard.refresh();
+            assertFalse(guard.admitting());
+            guard.refresh();
+            assertTrue(guard.admitting());
+
+            clock.add(Duration.ofSeconds(11));
+            assertFalse(guard.admitting());
+            assertEquals(1.0, metrics.get("mall.gateway.adaptive.kafka.blocked").tag("reason", "stale").counter().count());
+            refreshThreeTimes(guard);
+            assertTrue(guard.admitting());
+
+            when(orderAdmin.describeTopics(List.of(SQL))).thenThrow(new IllegalStateException("order broker down"));
+            guard.refresh();
+            assertFalse(guard.admitting());
+            assertEquals(-1.0, metrics.get("mall.gateway.adaptive.kafka.lag").gauge().value());
+            assertEquals(1.0, metrics.get("mall.gateway.adaptive.kafka.sample.errors").counter().count());
+            assertEquals(1.0, metrics.get("mall.gateway.adaptive.kafka.blocked").tag("reason", "unavailable").counter().count());
+
+            stubStageBroker(orderAdmin, SQL, ORDERS, committed, 0);
+            guard.refresh();
+            guard.refresh();
+            assertFalse(guard.admitting());
+            guard.refresh();
+            assertTrue(guard.admitting());
+            awaitSalesIdle(guard);
+        } finally {
+            guard.close();
+        }
+    }
+
+    @Test
+    void observeSalesPolicyInStrictModeProtectsOrdersWhileIgnoringSalesFaults() {
+        Admin orderAdmin = mock(Admin.class);
+        Admin salesAdmin = mock(Admin.class);
+        stubStageBroker(orderAdmin, SQL, ORDERS, committed, 0);
+        stubStageBroker(salesAdmin, CREATED, SALES, confirmed, 0, 1);
+        committed.set(10);
+        owners.remove(SALES);
+        var guard = observeGuard(orderAdmin, salesAdmin, "strict", Duration.ofSeconds(10));
+        try {
+            refreshThreeTimes(guard);
+            awaitSalesIdle(guard);
+            assertTrue(guard.admitting());
+            assertTrue(salesErrors() >= 1.0);
+
+            committed.set(6);
+            guard.refresh();
+            assertFalse(guard.admitting());
+            assertEquals(1.0, metrics.get("mall.gateway.adaptive.kafka.blocked").tag("reason", "order_overdue").counter().count());
+
+            committed.set(10);
+            guard.refresh();
+            guard.refresh();
+            assertFalse(guard.admitting());
+            guard.refresh();
+            assertTrue(guard.admitting());
+            awaitSalesIdle(guard);
+        } finally {
+            guard.close();
+        }
+    }
+
+    private static void awaitSalesIdle(KafkaBacklogGuard guard) {
+        await().atMost(Duration.ofSeconds(2)).until(guard::salesIdle);
+    }
+
+    private double salesErrors() {
+        var counter = metrics.find("mall.gateway.delivery.sample.errors").tag("stage", "sales").tag("group", SALES).counter();
+        return counter == null ? 0.0 : counter.count();
+    }
+
+    private KafkaBacklogGuard observeGuard(Admin orderAdmin, Admin salesAdmin, String policy, Duration staleAfter) {
+        try (var factory = mockStatic(Admin.class)) {
+            factory.when(() -> Admin.create(anyMap())).thenReturn(orderAdmin, salesAdmin);
+            return new KafkaBacklogGuard("localhost:1", SQL, ORDERS, Duration.ofMillis(750), staleAfter,
+                    "sql-durable", false, metrics, policy, Duration.ofSeconds(3), 50, "observe");
+        }
+    }
+
+    private void stubStageBroker(Admin client, String topic, String group, AtomicLong position, int... partitions) {
+        var infos = new java.util.ArrayList<TopicPartitionInfo>();
+        for (int part : partitions) {
+            infos.add(new TopicPartitionInfo(part, null, List.of(), List.of()));
+        }
+        var description = new TopicDescription(topic, false, infos);
+        var topics = mock(DescribeTopicsResult.class);
+        when(topics.topicNameValues()).thenReturn(Map.of(topic, KafkaFuture.completedFuture(description)));
+        when(client.describeTopics(List.of(topic))).thenReturn(topics);
+        owners.put(group, membership(group, topic, ConsumerGroupState.STABLE, partitions));
+        var offsets = mock(ListConsumerGroupOffsetsResult.class);
+        when(offsets.partitionsToOffsetAndMetadata()).thenAnswer(call -> {
+            var result = new HashMap<TopicPartition, OffsetAndMetadata>();
+            for (int part : partitions) {
+                if (position.get() >= 0) {
+                    result.put(new TopicPartition(topic, part), new OffsetAndMetadata(position.get()));
+                }
+            }
+            return KafkaFuture.completedFuture(result);
+        });
+        when(client.listConsumerGroupOffsets(group)).thenReturn(offsets);
+        when(client.describeConsumerGroups(anyCollection())).thenAnswer(call -> {
+            Map<String, KafkaFuture<ConsumerGroupDescription>> result = new HashMap<>();
+            for (String name : call.<List<String>>getArgument(0)) {
+                if (owners.containsKey(name)) {
+                    result.put(name, KafkaFuture.completedFuture(owners.get(name)));
+                } else {
+                    var missing = new org.apache.kafka.common.internals.KafkaFutureImpl<ConsumerGroupDescription>();
+                    missing.completeExceptionally(new IllegalStateException("unavailable group"));
+                    result.put(name, missing);
+                }
+            }
+            return new DescribeConsumerGroupsResult(result);
+        });
+        var previousClientTimestamp = new AtomicBoolean();
+        when(client.listOffsets(anyMap())).thenAnswer(call -> {
+            Map<TopicPartition, OffsetSpec> request = call.getArgument(0);
+            boolean timestampRead = request.values().iterator().next() instanceof OffsetSpec.TimestampSpec;
+            boolean hardRead = timestampRead && previousClientTimestamp.getAndSet(timestampRead);
+            if (!timestampRead) {
+                previousClientTimestamp.set(false);
+            }
+            var results = new HashMap<TopicPartition, KafkaFuture<ListOffsetsResultInfo>>();
+            request.forEach((partition, spec) -> {
+                long offset = spec instanceof OffsetSpec.EarliestSpec ? 3 : spec instanceof OffsetSpec.LatestSpec ? 10 : 8;
+                if (hardRead) {
+                    offset = hardBoundary;
+                }
+                results.put(partition, KafkaFuture.completedFuture(new ListOffsetsResultInfo(offset, 0, Optional.empty())));
+            });
+            return new ListOffsetsResult(results);
+        });
     }
 
     private double value(String metric, String group) {

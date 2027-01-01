@@ -82,6 +82,25 @@ IntakeBounds ==
     /\ (limit >= Initial => IntakePercent(limit, TRUE) = 100)
     /\ \A other \in limit..Ceiling : IntakePercent(limit, TRUE) <= IntakePercent(other, TRUE)
 
+ProtectedLimit(current, healthy) ==
+    IF ~healthy THEN current
+    ELSE LET reserve == IF current \div 4 > 0 THEN current \div 4 ELSE 1
+         IN IF current + reserve > Ceiling THEN Ceiling ELSE current + reserve
+PaymentReserveBounds ==
+    /\ ProtectedLimit(limit, FALSE) = limit
+    /\ ProtectedLimit(limit, TRUE) \in limit..Ceiling
+    /\ (limit < Ceiling => ProtectedLimit(limit, TRUE) > limit)
+    /\ (limit = Ceiling => ProtectedLimit(limit, TRUE) = Ceiling)
+
+CutIntakePercent(current, ref, fresh) ==
+    IF ~fresh \/ current >= ref THEN 100
+    ELSE LET pct == (100 * current) \div ref IN IF pct < 25 THEN 25 ELSE pct
+CutIntakeBounds ==
+    \A ref \in Initial..Ceiling :
+        /\ CutIntakePercent(limit, ref, FALSE) = 100
+        /\ CutIntakePercent(limit, ref, TRUE) \in 25..100
+        /\ (limit >= ref => CutIntakePercent(limit, ref, TRUE) = 100)
+
 AllowClaimWait(samples, age, faults, ms) ==
   /\ samples >= 20 /\ age < 2 /\ faults = 0
   /\ limit >= Initial /\ cutAt = 0 /\ ms * 4 <= Target

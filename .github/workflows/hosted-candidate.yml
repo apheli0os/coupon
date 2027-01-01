@@ -40,7 +40,7 @@ jobs:
         env:
           JACOCO_SESSION: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          python3 -B scripts/ci_maven.py -B -ntp -pl mall-coupon-service,mall-seckill-service,mall-order-service -am "-Djacoco.sessionId=$JACOCO_SESSION" test checkstyle:check spotbugs:check
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-coupon-service,mall-seckill-service,mall-order-service,mall-gateway -am "-Djacoco.sessionId=$JACOCO_SESSION" test checkstyle:check spotbugs:check
           python3 -B scripts/check_diff_coverage.py --base origin/main --session "$JACOCO_SESSION" --min-coverage 75
   issuance-integration:
     if: github.event.repository.visibility == 'public'
@@ -91,7 +91,7 @@ jobs:
         run: |
           bash scripts/verified-tla.sh "$RUNNER_TEMP/tla2tools.jar"
           cd formal/models
-          for model in CouponRedisWallet CouponDirectWallet CouponExpedite CouponIssueCommit CouponDeliverySignals OptionalCouponCheckout CouponClaimClient ActivityTemplateLifecycle CouponTemplateBuckets WalletEmptyRead CouponIssueScheduling KafkaDurableClose SharedSkuInventory LocalChannelPayment; do
+          for model in CouponRedisWallet CouponDirectWallet CouponExpedite CouponIssueCommit CouponDeliverySignals OptionalCouponCheckout CouponClaimClient ActivityTemplateLifecycle CouponTemplateBuckets WalletEmptyRead CouponIssueScheduling KafkaDurableClose SharedSkuInventory LocalChannelPayment OrderCreationSignal PaymentPriority DeliveryCoverage ProgressiveBacklog AdaptiveFeedback; do
             echo "Verifying $model"
             java -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC -workers 2 -cleanup -metadir "$RUNNER_TEMP/$model" -config "$model.cfg" "$model.tla"
           done

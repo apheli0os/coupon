@@ -19,7 +19,7 @@ final class AdaptiveConcurrencyLimiter {
     }
 
     enum Acquisition {
-        ACQUIRED, OBSERVED, SATURATED, RETIRED
+        ACQUIRED, RESERVED, OBSERVED, SATURATED, RETIRED
     }
 
     record Saturation(int inFlight, int limit, int maximum, double windowMillis, long successes, long failures,
@@ -59,6 +59,9 @@ final class AdaptiveConcurrencyLimiter {
     private volatile double successfulRate = Double.NaN;
     private volatile long lastCut;
     private volatile boolean hasCut;
+    private volatile boolean urgentCut;
+    private volatile boolean slowPressure;
+    private volatile int cutReference;
     private volatile Saturation lastSaturation;
 
     AdaptiveConcurrencyLimiter(Policy policy, LongSupplier clock) {
@@ -69,6 +72,7 @@ final class AdaptiveConcurrencyLimiter {
         this.rejectionObserver = rejectionObserver;
         this.policy = policy;
         this.clock = clock;
+        this.cutReference = policy.initial();
         this.admissionState = new AtomicLong(packAdmissionState(policy.initial(), 0));
         this.targetNanos = policy.target().toNanos();
         this.windowNanos = policy.window().toNanos();
@@ -93,10 +97,20 @@ final class AdaptiveConcurrencyLimiter {
     }
 
     Acquisition acquire(int ceiling, int hardCeiling, boolean shadow, boolean observeSaturation) {
+        return acquire(ceiling, hardCeiling, shadow, observeSaturation, false);
+    }
+
+    Acquisition acquirePayment(boolean allowReserve, boolean shadow) {
+        return acquire(Integer.MAX_VALUE, Integer.MAX_VALUE, shadow, false, allowReserve);
+    }
+
+    private Acquisition acquire(int ceiling, int hardCeiling, boolean shadow, boolean observeSaturation,
+                                boolean allowReserve) {
         rotate(clock.getAsLong());
         long current;
         int inFlight;
         int limit;
+        int effectiveLimit;
         do {
             current = admissionState.get();
             if (current < 0) {
@@ -104,11 +118,12 @@ final class AdaptiveConcurrencyLimiter {
             }
             inFlight = inFlight(current);
             limit = currentLimit(current);
+            effectiveLimit = allowReserve ? protectedPaymentLimit(limit) : limit;
             if (inFlight >= policy.maximum() || inFlight >= hardCeiling
-                    || !shadow && (inFlight >= limit || inFlight >= ceiling)) {
+                    || !shadow && (inFlight >= effectiveLimit || inFlight >= ceiling)) {
                 if (rejectionObserver != null) {
                     try {
-                        rejectionObserver.rejected(inFlight, shadow ? policy.maximum() : limit,
+                        rejectionObserver.rejected(inFlight, shadow ? policy.maximum() : effectiveLimit,
                                 shadow ? hardCeiling : Math.min(ceiling, hardCeiling));
                     } catch (RuntimeException ignored) {
                     }
@@ -123,7 +138,33 @@ final class AdaptiveConcurrencyLimiter {
                 return Acquisition.SATURATED;
             }
         } while (!admissionState.compareAndSet(current, packAdmissionState(limit, inFlight + 1)));
-        return inFlight >= limit || inFlight >= ceiling ? Acquisition.OBSERVED : Acquisition.ACQUIRED;
+        if (inFlight >= effectiveLimit || inFlight >= ceiling) {
+            return Acquisition.OBSERVED;
+        }
+        return inFlight >= limit ? Acquisition.RESERVED : Acquisition.ACQUIRED;
+    }
+
+    int protectedPaymentLimit() {
+        return protectedPaymentLimit(limit());
+    }
+
+    private int protectedPaymentLimit(int limit) {
+        if (!paymentReserveHealthy()) {
+            return limit;
+        }
+        int reserve = Math.max(1, limit / 4);
+        return (int) Math.min(policy.maximum(), (long) limit + reserve);
+    }
+
+    private boolean paymentReserveHealthy() {
+        if (urgentCut) {
+            return false;
+        }
+        if (hasCut && clock.getAsLong() - lastCut < windowNanos) {
+            return false;
+        }
+        Window seen = window.get();
+        return seen.failed() == 0 && seen.severe() == 0;
     }
 
     boolean retireIfIdle() {
@@ -194,16 +235,48 @@ final class AdaptiveConcurrencyLimiter {
 
     int intakePercent() {
         int limit = limit();
-        if (!hasCut || limit >= policy.initial()) {
+        return Math.min(cutIntakePercent(limit), liveIntakePercent(limit));
+    }
+
+    private int cutIntakePercent(int limit) {
+        int reference = Math.max(policy.initial(), cutReference);
+        if (!hasCut || limit >= reference) {
             return 100;
         }
         double elapsedWindows = (double) (clock.getAsLong() - lastCut) / windowNanos;
         if (elapsedWindows >= 4.0) {
             return 100;
         }
-        int base = Math.max(25, (int) (100L * limit / policy.initial()));
+        int base = Math.max(25, (int) (100L * limit / reference));
         int restored = (int) (25.0 * Math.max(0.0, elapsedWindows - 1.0));
         return Math.min(100, base + restored);
+    }
+
+    private int liveIntakePercent(int limit) {
+        int inFlight = inFlight(admissionState.get());
+        int concurrencyShare;
+        if (inFlight > limit) {
+            concurrencyShare = 25;
+        } else if (inFlight >= limit) {
+            concurrencyShare = 50;
+        } else if (inFlight * 5L >= limit * 4L) {
+            concurrencyShare = 75;
+        } else {
+            concurrencyShare = 100;
+        }
+        int latencyShare = slowPressure ? 75 : 100;
+        Window seen = window.get();
+        long total = seen.total();
+        if (total >= SATURATED_MIN_SAMPLES) {
+            long success = seen.success();
+            if (seen.failed() * 10L >= total || seen.severe() * 2L > success) {
+                latencyShare = Math.min(latencyShare, 50);
+            } else if (seen.severe() * 20L > success || seen.elevated() * 20L > success
+                    || seen.slow() * 20L > success) {
+                latencyShare = Math.min(latencyShare, 75);
+            }
+        }
+        return Math.min(concurrencyShare, latencyShare);
     }
 
     int inFlight() {
@@ -286,6 +359,9 @@ final class AdaptiveConcurrencyLimiter {
         int required = nearCapacity ? SATURATED_MIN_SAMPLES : policy.minSamples();
         boolean stale = elapsed - windowNanos >= windowNanos;
         if (samples < required || stale) {
+            if (stale) {
+                urgentCut = false;
+            }
             boolean cleanRecovery = !stale && limit < policy.initial() && success > 0
                     && failed == 0 && overRecovery == 0 && growthCooldown == 0;
             lowTrafficRecoveryWindows = cleanRecovery ? lowTrafficRecoveryWindows + 1 : 0;
@@ -294,6 +370,7 @@ final class AdaptiveConcurrencyLimiter {
                 lowTrafficRecoveryWindows = 0;
             }
             slowWindows = 0;
+            slowPressure = false;
             healthyWindows = 0;
             rateBeforeGrowth = 0;
             growthCooldown = 0;
@@ -323,11 +400,17 @@ final class AdaptiveConcurrencyLimiter {
             slowWindows++;
             if (slowWindows == 2) {
                 decrease(absoluteTail, mean);
+            } else {
+                slowPressure = true;
             }
         } else {
             slowWindows = 0;
+            slowPressure = false;
             if (overTarget * 20 <= success) {
                 latencyBeforeCut = 0;
+                if (failed == 0 && sample.severe() == 0) {
+                    urgentCut = false;
+                }
             }
             if (growthCooldown > 0) {
                 growthCooldown--;
@@ -348,14 +431,22 @@ final class AdaptiveConcurrencyLimiter {
 
     private synchronized void decrease(boolean urgent, double mean) {
         int limit = currentLimit(admissionState.get());
+        long now = clock.getAsLong();
+        int reference = Math.max(policy.initial(), limit);
+        cutReference = !hasCut || (double) (now - lastCut) / windowNanos >= 4.0
+                ? reference : Math.max(cutReference, reference);
+        if (urgent) {
+            urgentCut = true;
+        }
+        lastCut = now;
+        hasCut = true;
         long reduced = urgent ? limit * 4L / 5 : limit * 9L / 10;
         setLimit(Math.max(policy.minimum(), (int) reduced));
-        lastCut = clock.getAsLong();
-        hasCut = true;
         latencyBeforeCut = mean;
         growthCooldown = 0;
         healthyWindows = 0;
         slowWindows = 0;
+        slowPressure = false;
     }
 
     private synchronized void recover(boolean nearCapacity) {
@@ -367,6 +458,7 @@ final class AdaptiveConcurrencyLimiter {
             rateBeforeGrowth = successfulRate;
         }
         setLimit(next);
+        urgentCut = false;
         healthyWindows = 0;
     }
 

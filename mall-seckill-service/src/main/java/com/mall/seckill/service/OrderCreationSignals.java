@@ -19,6 +19,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 @Component
@@ -26,8 +27,9 @@ import java.util.function.Supplier;
 public final class OrderCreationSignals {
     private static final String READ = "mall.seckill.creation.read";
     private static final long EXTENDED_WAIT_MS = 200L;
+    private static final Duration RECENT_TTL = Duration.ofSeconds(5);
     private final Cache<Key, Boolean> recent = Caffeine.newBuilder()
-            .maximumSize(8192).expireAfterWrite(Duration.ofSeconds(1)).build();
+            .maximumSize(8192).expireAfterWrite(RECENT_TTL).build();
     private final ConcurrentHashMap<Key, CompletableFuture<Boolean>> waiting = new ConcurrentHashMap<>();
     private final Semaphore slots;
     private final Semaphore extendedSlots;
@@ -86,7 +88,7 @@ public final class OrderCreationSignals {
         }
         for (var message : messages) {
             if (message == null || message.getActivityId() == null || message.getUserId() == null
-                    || message.getOrderId() == null || message.getOrderId().length() > 64
+                    || message.getOrderId() == null || message.getOrderId().isBlank() || message.getOrderId().length() > 64
                     || !Integer.valueOf(SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET).equals(message.getStockBucket())) {
                 continue;
             }
@@ -124,16 +126,31 @@ public final class OrderCreationSignals {
             slots.release();
             return immediate(query, skipped);
         }
+        var slotHeld = new AtomicBoolean(true);
+        if (recent.getIfPresent(key) != null || ready.isDone()) {
+            waiting.remove(key, ready);
+            releaseSlot(slotHeld);
+            return immediate(query, direct);
+        }
         boolean extended = candidate && extendedSlots.tryAcquire();
+        var extendedHeld = new AtomicBoolean(extended);
+        Runnable releaseWait = () -> {
+            waiting.remove(key, ready);
+            if (extendedHeld.compareAndSet(true, false)) {
+                extendedSlots.release();
+            }
+        };
+        Runnable releaseAll = () -> {
+            releaseWait.run();
+            releaseSlot(slotHeld);
+        };
         try {
             if (extended) {
                 granted.increment();
             }
-            if (recent.getIfPresent(key) != null) {
-                ready.complete(true);
-            }
             long budget = notificationBudget(extended);
             var response = ready.completeOnTimeout(false, budget, TimeUnit.MILLISECONDS)
+                    .whenComplete((found, failure) -> releaseWait.run())
                     .thenApplyAsync(found -> {
                         (found ? signalled : timeout).increment();
                         if (extended && !found) {
@@ -141,19 +158,22 @@ public final class OrderCreationSignals {
                         }
                         return query.get();
                     }, reads);
-            response.whenComplete((value, failure) -> release(key, ready, extended));
+            response.whenComplete((value, failure) -> {
+                releaseAll.run();
+                if (!ready.isDone()) {
+                    ready.cancel(false);
+                }
+            });
             return response;
         } catch (RuntimeException rejected) {
-            release(key, ready, extended);
+            releaseAll.run();
+            ready.cancel(false);
             throw rejected;
         }
     }
 
-    private void release(Key key, CompletableFuture<Boolean> ready, boolean extended) {
-        if (waiting.remove(key, ready)) {
-            if (extended) {
-                extendedSlots.release();
-            }
+    private void releaseSlot(AtomicBoolean held) {
+        if (held.compareAndSet(true, false)) {
             slots.release();
         }
     }

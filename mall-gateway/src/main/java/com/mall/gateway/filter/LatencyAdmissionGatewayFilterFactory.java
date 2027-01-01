@@ -42,9 +42,10 @@ public class LatencyAdmissionGatewayFilterFactory
     private static final String BUSINESS_CODE_HEADER = "X-Mall-Business-Code";
     private static final Pattern ACTIVITY_BUY_PATH = Pattern.compile("^/api/seckill/([0-9]{1,19})/buy/?$");
 
-    private static final String PAYMENT = "order-confirmed-pay";
+    private static final String PAYMENT = PaymentPriority.PAYMENT_TAG;
     private final MeterRegistry metrics;
-    private PaymentPriority paymentPriority;
+    private final Counter paymentReserveUsed;
+    private volatile PaymentPriority paymentPriority;
     private ClaimPermitWait claimWait;
     private final ObjectProvider<KafkaBacklogGuard> backlogGuard;
     private final ConcurrentMap<String, RouteLimiters> routes = new ConcurrentHashMap<>();
@@ -54,6 +55,7 @@ public class LatencyAdmissionGatewayFilterFactory
         super(Config.class);
         this.metrics = metrics;
         this.backlogGuard = backlogGuard;
+        this.paymentReserveUsed = Counter.builder("mall.gateway.payment.reserve.used").register(metrics);
     }
 
     @Autowired
@@ -137,9 +139,11 @@ public class LatencyAdmissionGatewayFilterFactory
         }).set(!config.enabled ? 0 : shadow ? -1 : 1);
         Counter concurrencyRejected = rejectionCounter(config, "concurrency");
         Counter backlogRejected = rejectionCounter(config, "backlog");
-        PaymentPriority priority = PaymentPriority.isIntake(config.metricTag) ? paymentPriority : null;
-        Counter shed = priority == null ? null : rejectionCounter(config, "payment_pressure");
-        Counter wouldShed = priority == null ? null : observationCounter(config, "payment_pressure");
+        boolean intakeRoute = PaymentPriority.isIntake(config.metricTag);
+        boolean paymentRoute = PaymentPriority.isPayment(config.metricTag);
+        PaymentPriority configuredPriority = intakeRoute ? paymentPriority : null;
+        Counter shed = configuredPriority == null ? null : rejectionCounter(config, "payment_pressure");
+        Counter wouldShed = configuredPriority == null ? null : observationCounter(config, "payment_pressure");
         Counter activitySaturation = activities == null ? null : saturationCounter(config, "activity");
         Counter routeSaturation = saturationCounter(config, "route");
         Counter observedActivity = observationCounter(config, "activity");
@@ -147,7 +151,7 @@ public class LatencyAdmissionGatewayFilterFactory
         KafkaBacklogGuard guard = config.checkBacklog ? backlogGuard.getIfAvailable() : null;
 
         return (exchange, chain) -> Mono.defer(() -> {
-            if (PAYMENT.equals(config.metricTag)) {
+            if (paymentRoute) {
                 PaymentGatewayTiming.enteredAdmission(exchange);
             }
             if (!config.enabled || !matches(config, exchange)) {
@@ -162,15 +166,17 @@ public class LatencyAdmissionGatewayFilterFactory
             if (activities != null && activityId == null) {
                 return reject(exchange, HttpStatus.BAD_REQUEST, "无效的活动编号");
             }
+            PaymentPriority activePriority = paymentPriority;
+            PaymentPriority priority = intakeRoute ? activePriority : null;
             if (priority != null && priority.defer(exchange, intakePercent())) {
                 var state = enforcement.get(PAYMENT);
                 if (!shadow && priority.enforcing() && state != null && state.get() == 1) {
-                    shed.increment();
+                    (shed != null ? shed : rejectionCounter(config, "payment_pressure")).increment();
                     exchange.getResponse().getHeaders().set("X-Mall-Admission-Reason", "payment_pressure");
                     return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "正在处理已有订单，请稍后再试",
                             "seckill-buy".equals(config.metricTag));
                 }
-                wouldShed.increment();
+                (wouldShed != null ? wouldShed : observationCounter(config, "payment_pressure")).increment();
             }
             var activity = activities == null ? null : activities.acquire(activityId, limiter.limit() - 1,
                     limiter.maximum() - 1, shadow);
@@ -179,11 +185,18 @@ public class LatencyAdmissionGatewayFilterFactory
                 activitySaturation.increment();
                 return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "当前请求过多，请稍后再试");
             }
-            var admission = limiter.acquire(Integer.MAX_VALUE, Integer.MAX_VALUE, shadow, capture);
+            var admission = paymentRoute
+                    ? limiter.acquirePayment(
+                            !shadow && activePriority != null && activePriority.enforcing()
+                                    && PaymentPriority.isProtectedPayment(exchange),
+                            shadow)
+                    : limiter.acquire(Integer.MAX_VALUE, Integer.MAX_VALUE, shadow, capture);
             if (admission == AdaptiveConcurrencyLimiter.Acquisition.SATURATED && capture && !shadow
                     && activities == null && guard == null && claimWait != null && claimWait.enabled()) {
-                return claimWait.defer(limiter, () -> priority == null || !priority.enforcing() || intakePercent() == 100,
-                        () -> chain.filter(exchange), () -> rejectRoute(exchange, concurrencyRejected, routeSaturation),
+                return claimWait.defer(limiter, () -> {
+                    PaymentPriority currentPriority = intakeRoute ? paymentPriority : null;
+                    return currentPriority == null || !currentPriority.enforcing() || intakePercent() == 100;
+                }, () -> chain.filter(exchange), () -> rejectRoute(exchange, concurrencyRejected, routeSaturation),
                         signal -> outcome(exchange, signal));
             }
             if (admission == AdaptiveConcurrencyLimiter.Acquisition.SATURATED
@@ -199,6 +212,8 @@ public class LatencyAdmissionGatewayFilterFactory
                     observedActivity.increment();
                 } else if (admission == AdaptiveConcurrencyLimiter.Acquisition.OBSERVED) {
                     observedRoute.increment();
+                } else if (admission == AdaptiveConcurrencyLimiter.Acquisition.RESERVED) {
+                    paymentReserveUsed.increment();
                 }
                 return chain.filter(exchange);
             }).doFinally(signal -> {

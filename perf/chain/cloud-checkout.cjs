@@ -249,12 +249,20 @@ async function claim(send, template, user, key, trace = null, pause = sleep, gre
   }
 }
 
+function orderRetryDelay(index, seed, fastRecheck, orderEarlier) {
+  if (index === 0 && fastRecheck) return 100 + Math.floor(150 * jitter(seed, 1));
+  const move = orderEarlier ? (index === 0 ? -600 : index === 1 ? 600 : 0) : 0;
+  return Math.min(5000, 1000 * 2 ** index) + move + Math.floor(500 * jitter(seed, index + 1));
+}
+
 async function buy(send, activity, user, key, waitForCreation = false, pause = sleep, trace = null) {
   const path = '/api/seckill/' + activity;
   let receipt = await send('buy', path + '/buy?receiptVersion=2', 'POST', key);
   const order = receipt?.orderId;
   const accepted = receipt?.state === 'KAFKA_DURABLE_ACCEPTED';
   const wait = waitForCreation && accepted;
+  const fastAwaitEnabled = wait && process.env.CHECKOUT_FAST_ORDER_RECHECK === 'true';
+  let fastAwaitRecheck = false;
   const seed = user * 31 + 19;
   for (let i = 0; i < 5 && receipt?.state === 'PENDING_CONFIRMATION'; i++) {
     await trackPause(trace, 'order', 200 * (i + 1), pause);
@@ -268,14 +276,19 @@ async function buy(send, activity, user, key, waitForCreation = false, pause = s
   if (!wait) await trackPause(trace, 'order', 200 + Math.floor(150 * jitter(seed, 0)), pause);
   for (let i = 0; i < 14; i++) {
     if (trace) trace.resultReads++;
-    const query = wait && i === 0 ? '&awaitCreation=true' : '';
+    const query = (wait && i === 0) || (fastAwaitRecheck && i === 1) ? '&awaitCreation=true' : '';
     const value = await send('result', '/api/seckill/result?activityId=' + activity + '&orderId=' + order + query);
     if (value?.releaseReason || (value?.receiptOrderId != null && value.receiptOrderId !== order)
         || (value?.orderId != null && value.orderId !== order)) throw new Error('order_identity');
     if (value?.orderId === order) return receipt;
-    if (i === 0 && trace?.quick && accepted && emptyOrderResponse(value)) trace.orderEarlier = true;
-    const move = trace?.orderEarlier ? (i === 0 ? -600 : i === 1 ? 600 : 0) : 0;
-    if (i < 13) await trackPause(trace, 'order', Math.min(5000, 1000 * 2 ** i) + move + Math.floor(500 * jitter(seed, i + 1)), pause);
+    const emptyPending = i === 0 && accepted && emptyOrderResponse(value);
+    if (fastAwaitEnabled && emptyPending) {
+      fastAwaitRecheck = true;
+      if (trace) trace.orderEarlier = true;
+    } else if (!fastAwaitEnabled && trace?.quick && emptyPending) {
+      trace.orderEarlier = true;
+    }
+    if (i < 13) await trackPause(trace, 'order', orderRetryDelay(i, seed, fastAwaitRecheck, !fastAwaitRecheck && trace?.orderEarlier), pause);
   }
   throw new Error('order_incomplete');
 }
@@ -1001,4 +1014,4 @@ function idleSockets(required = Infinity) {
   return idle;
 }
 
-module.exports = { enroll, greenSelection, recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, redisIssuanceForSmoke, readDuringWithdrawal };
+module.exports = { enroll, greenSelection, recordIntakeDecision, failedResponse, emptyOrderResponse, orderRetryDelay, retrySummary, retryTrace, quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, redisIssuanceForSmoke, readDuringWithdrawal };

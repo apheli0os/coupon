@@ -8,7 +8,9 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Queue;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -163,6 +165,142 @@ class OrderCreationSignalsTest {
         } finally {
             registry.close();
             UserContext.clear();
+        }
+    }
+
+    @Test
+    void extendedWaitReleasesBeforeQueryWhileTotalSlotCoversQueuedExecution() throws Exception {
+        var wakeMeters = new SimpleMeterRegistry();
+        var timeoutMeters = new SimpleMeterRegistry();
+        try {
+            Queue<Runnable> wakeQueue = new ConcurrentLinkedQueue<>();
+            var wakeSignals = new OrderCreationSignals(wakeQueue::add, wakeMeters, 4, 5000, 100);
+            var first = wakeSignals.read(1, 1, "a", () -> "first").toCompletableFuture();
+            assertEquals(1.0, wakeMeters.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(1.0, wakeMeters.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            wakeSignals.afterCreation(List.of(created(1, 1, "a")));
+            assertEquals(1, wakeQueue.size());
+            assertEquals(1.0, wakeMeters.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(0.0, wakeMeters.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            var second = wakeSignals.read(1, 2, "b", () -> "second").toCompletableFuture();
+            var third = wakeSignals.read(1, 3, "c", () -> "third").toCompletableFuture();
+            var fourth = wakeSignals.read(1, 4, "d", () -> "fourth").toCompletableFuture();
+            assertEquals(2.0, wakeMeters.get("mall.seckill.creation.read.extended.granted").counter().count());
+            assertEquals(1.0, wakeMeters.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            assertEquals(4.0, wakeMeters.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals("overflow", wakeSignals.read(1, 5, "e", () -> "overflow").toCompletableFuture().join());
+            assertEquals(1.0, count(wakeMeters, "skipped"));
+            assertEquals(1, wakeQueue.size());
+            second.cancel(false);
+            third.cancel(false);
+            fourth.cancel(false);
+            assertEquals(1.0, wakeMeters.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(0.0, wakeMeters.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            wakeQueue.poll().run();
+            assertEquals("first", first.get(2, TimeUnit.SECONDS));
+            assertEquals(0.0, wakeMeters.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(0.0, wakeMeters.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+
+            var cap1 = wakeSignals.read(1, 11, "k1", () -> "k1").toCompletableFuture();
+            var cap2 = wakeSignals.read(1, 12, "k2", () -> "k2").toCompletableFuture();
+            var cap3 = wakeSignals.read(1, 13, "k3", () -> "k3").toCompletableFuture();
+            var cap4 = wakeSignals.read(1, 14, "k4", () -> "k4").toCompletableFuture();
+            assertEquals(4.0, wakeMeters.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(1.0, wakeMeters.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            assertEquals("capped", wakeSignals.read(1, 15, "k5", () -> "capped").toCompletableFuture().join());
+            assertEquals(2.0, count(wakeMeters, "skipped"));
+            cap1.cancel(false);
+            cap2.cancel(false);
+            cap3.cancel(false);
+            cap4.cancel(false);
+            assertEquals(0.0, wakeMeters.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(0.0, wakeMeters.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+
+            Queue<Runnable> timeoutQueue = new ConcurrentLinkedQueue<>();
+            var timeoutSignals = new OrderCreationSignals(timeoutQueue::add, timeoutMeters, 1, 1, 0);
+            var timedOut = timeoutSignals.read(2, 7, "slow", () -> "pending").toCompletableFuture();
+            await().atMost(2, TimeUnit.SECONDS).untilAsserted(() -> assertEquals(1, timeoutQueue.size()));
+            assertEquals(1.0, timeoutMeters.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals("overflow", timeoutSignals.read(2, 8, "other", () -> "overflow").toCompletableFuture().join());
+            assertEquals(1.0, count(timeoutMeters, "skipped"));
+            assertEquals(1, timeoutQueue.size());
+            timeoutSignals.afterCreation(List.of(created(2, 7, "slow")));
+            assertEquals("created", timeoutSignals.read(2, 7, "slow", () -> "created").toCompletableFuture().join());
+            assertEquals(1.0, count(timeoutMeters, "direct"));
+            timeoutQueue.poll().run();
+            assertEquals("pending", timedOut.get(2, TimeUnit.SECONDS));
+            assertEquals(1.0, count(timeoutMeters, "timeout"));
+            assertEquals(0.0, timeoutMeters.get("mall.seckill.creation.read.waiting").gauge().value());
+        } finally {
+            timeoutMeters.close();
+            wakeMeters.close();
+        }
+    }
+
+    @Test
+    void lateNotificationHitsRecentDirectlyAndCancellationOrRejectionReclaimsExactSlots() throws Exception {
+        var metrics = new SimpleMeterRegistry();
+        var cancelMetrics = new SimpleMeterRegistry();
+        var rejectedMetrics = new SimpleMeterRegistry();
+        try {
+            var timed = new OrderCreationSignals(Runnable::run, metrics, 2, 1, 0);
+            assertEquals("pending", timed.read(3, 9, "late", () -> "pending").toCompletableFuture().get(3, TimeUnit.SECONDS));
+            assertEquals(1.0, count(metrics, "timeout"));
+            timed.afterCreation(List.of(created(3, 9, "late")));
+            assertEquals("created", timed.read(3, 9, "late", () -> "created").toCompletableFuture().join());
+            assertEquals(1.0, count(metrics, "direct"));
+            assertEquals(0.0, metrics.get("mall.seckill.creation.read.waiting").gauge().value());
+
+            Queue<Runnable> queued = new ConcurrentLinkedQueue<>();
+            var signals = new OrderCreationSignals(queued::add, cancelMetrics, 4, 5000, 100);
+            var calls = new AtomicInteger();
+            var pending = signals.read(4, 11, "cancelled", calls::incrementAndGet).toCompletableFuture();
+            pending.cancel(false);
+            assertEquals(0.0, cancelMetrics.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(0.0, cancelMetrics.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            signals.afterCreation(List.of(created(4, 11, "cancelled")));
+            assertEquals(0, queued.size());
+            assertEquals(0, calls.get());
+            assertEquals(0.0, count(cancelMetrics, "signalled"));
+            assertEquals(0.0, count(cancelMetrics, "timeout"));
+
+            var queuedFuture = signals.read(4, 12, "queued-cancel", calls::incrementAndGet).toCompletableFuture();
+            signals.afterCreation(List.of(created(4, 12, "queued-cancel")));
+            assertEquals(1, queued.size());
+            assertEquals(1.0, cancelMetrics.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(0.0, cancelMetrics.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            queuedFuture.cancel(false);
+            assertEquals(0.0, cancelMetrics.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(0.0, cancelMetrics.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            queued.poll().run();
+            assertEquals(0, calls.get());
+            assertEquals(0.0, count(cancelMetrics, "signalled"));
+
+            var rejected = new OrderCreationSignals(task -> { throw new RejectedExecutionException(); },
+                    rejectedMetrics, 4, 5000, 100);
+            var lost = rejected.read(4, 13, "rejected", () -> 1).toCompletableFuture();
+            rejected.afterCreation(List.of(created(4, 13, "rejected")));
+            assertThrows(CompletionException.class, lost::join);
+            assertEquals(0.0, rejectedMetrics.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(0.0, rejectedMetrics.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            var r1 = rejected.read(4, 21, "r1", () -> 1).toCompletableFuture();
+            var r2 = rejected.read(4, 22, "r2", () -> 2).toCompletableFuture();
+            var r3 = rejected.read(4, 23, "r3", () -> 3).toCompletableFuture();
+            var r4 = rejected.read(4, 24, "r4", () -> 4).toCompletableFuture();
+            assertEquals(4.0, rejectedMetrics.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(1.0, rejectedMetrics.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            assertEquals(5, rejected.read(4, 25, "r5", () -> 5).toCompletableFuture().join());
+            assertEquals(1.0, count(rejectedMetrics, "skipped"));
+            r1.cancel(false);
+            r2.cancel(false);
+            r3.cancel(false);
+            r4.cancel(false);
+            assertEquals(0.0, rejectedMetrics.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(0.0, rejectedMetrics.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+        } finally {
+            rejectedMetrics.close();
+            cancelMetrics.close();
+            metrics.close();
         }
     }
 

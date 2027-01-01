@@ -435,6 +435,88 @@ class AdaptiveConcurrencyLimiterTest {
         }
     }
 
+    @Test
+    void paymentReserveAttributesReservedSlotsAtCasTimeAndRespectsFailureAndSevereBounds() throws Exception {
+        var payment = new AdaptiveConcurrencyLimiter(
+                new AdaptiveConcurrencyLimiter.Policy(2, 8, 12, WINDOW, 100, Duration.ofMillis(100)), time::get);
+        assertEquals(10, payment.protectedPaymentLimit());
+        assertEquals(100, payment.intakePercent());
+
+        var workers = Executors.newFixedThreadPool(16);
+        try {
+            var results = workers.invokeAll(Collections.nCopies(16,
+                    (Callable<AdaptiveConcurrencyLimiter.Acquisition>) () -> payment.acquirePayment(true, false)));
+            int acquired = 0;
+            int reserved = 0;
+            int saturated = 0;
+            for (var result : results) {
+                switch (result.get()) {
+                    case ACQUIRED -> acquired++;
+                    case RESERVED -> reserved++;
+                    case SATURATED -> saturated++;
+                    default -> throw new AssertionError("Unexpected acquisition " + result.get());
+                }
+            }
+            assertEquals(8, acquired);
+            assertEquals(2, reserved);
+            assertEquals(6, saturated);
+            assertEquals(10, payment.inFlight());
+            assertEquals(25, payment.intakePercent());
+        } finally {
+            workers.shutdownNow();
+        }
+        for (int i = 0; i < 10; i++) {
+            payment.complete(0, NEUTRAL);
+        }
+        assertEquals(0, payment.inFlight());
+        assertEquals(100, payment.intakePercent());
+
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.ACQUIRED, payment.acquirePayment(true, false));
+        payment.complete(Duration.ofMillis(201).toNanos(), SUCCESS);
+        assertEquals(8, payment.protectedPaymentLimit());
+        time.addAndGet(WINDOW.toNanos());
+        assertEquals(10, payment.protectedPaymentLimit());
+
+        recordBurst(payment, 8, 20);
+        record(payment, 92, 20, SUCCESS);
+        time.addAndGet(WINDOW.toNanos());
+        assertEquals(9, payment.limit());
+        record(payment, 100, 10, FAILURE);
+        time.addAndGet(WINDOW.toNanos());
+        assertEquals(7, payment.limit());
+        assertEquals(77, payment.intakePercent());
+        assertEquals(7, payment.protectedPaymentLimit());
+    }
+
+    @Test
+    void livePaymentPressureLowersIntakeOnNearCapacitySlownessAndRestoresAfterCleanWindow() {
+        for (int i = 0; i < 7; i++) {
+            assertTrue(limiter.tryAcquire());
+        }
+        assertEquals(100, limiter.intakePercent());
+        assertTrue(limiter.tryAcquire());
+        assertEquals(75, limiter.intakePercent());
+        assertTrue(limiter.tryAcquire());
+        assertTrue(limiter.tryAcquire());
+        assertEquals(50, limiter.intakePercent());
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.RESERVED, limiter.acquirePayment(true, false));
+        assertEquals(25, limiter.intakePercent());
+        for (int i = 0; i < 11; i++) {
+            limiter.complete(0, NEUTRAL);
+        }
+        assertEquals(0, limiter.inFlight());
+        assertEquals(100, limiter.intakePercent());
+
+        recordSlowWindow();
+        assertEquals(75, limiter.intakePercent());
+        assertEquals(10, endWindow());
+        assertEquals(75, limiter.intakePercent());
+        assertEquals(12, limiter.protectedPaymentLimit());
+        record(limiter, 100, 20, SUCCESS);
+        assertEquals(10, endWindow());
+        assertEquals(100, limiter.intakePercent());
+    }
+
     private void recordSlowWindow() {
         recordBurst(limiter, 8, 20);
         record(limiter, 86, 20, SUCCESS);

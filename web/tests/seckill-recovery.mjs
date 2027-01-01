@@ -54,7 +54,7 @@ function fixture(t, endpoints, pending, alignOrderRead, quickRecheck, awaitCreat
   return { view, state, store, lifetime }
 }
 
-test('a new durable order waits once then reads the original receipt without another purchase', async t => {
+test('a new durable order runs one bounded fast awaited recheck then falls back to backoff without another purchase', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
   t.mock.method(Math, 'random', () => 0)
   let posts = 0
@@ -64,16 +64,25 @@ test('a new durable order waits once then reads the original receipt without ano
     receipt: async () => assert.fail('already accepted'),
     result: async (activity, id, signal, session, wait) => {
       reads.push([activity, id, session.userId, wait])
-      return wait ? { message: 'pending' } : { orderId: originalId, orderStatus: 0 }
+      return reads.length < 3 ? { message: 'pending' } : { orderId: originalId, orderStatus: 0 }
     },
   }, undefined, false, false, true)
   await view.buy()
   await flush()
   assert.deepEqual(reads, [['11', originalId, '7', true]])
   assert.equal(JSON.parse(store.get(attemptKey)).orderId, originalId)
-  t.mock.timers.tick(1000)
+  t.mock.timers.tick(99)
   await flush()
-  assert.deepEqual(reads[1], ['11', originalId, '7', false])
+  assert.equal(reads.length, 1)
+  t.mock.timers.tick(1)
+  await flush()
+  assert.deepEqual(reads[1], ['11', originalId, '7', true])
+  t.mock.timers.tick(1999)
+  await flush()
+  assert.equal(reads.length, 2)
+  t.mock.timers.tick(1)
+  await flush()
+  assert.deepEqual(reads[2], ['11', originalId, '7', false])
   assert.equal(view.result.value.orderId, originalId)
   assert.equal(posts, 1)
 })
@@ -893,9 +902,19 @@ test('quick recheck pure helpers bound jitter, shift only retries 1 and 2, and r
 
   assert.equal(resolveNextOrderRetryMode(1, 'quick-first', true), 'quick-first')
   assert.equal(resolveNextOrderRetryMode(1, 'quick-first', false), 'standard')
+  assert.equal(resolveNextOrderRetryMode(1, 'await-fast', true), 'await-fast')
+  assert.equal(resolveNextOrderRetryMode(1, 'await-fast', false), 'standard')
+  assert.equal(resolveNextOrderRetryMode(2, 'await-fast', true), 'standard')
   assert.equal(resolveNextOrderRetryMode(2, 'quick-second', true), 'quick-second')
   assert.equal(resolveNextOrderRetryMode(2, 'quick-second', false), 'quick-second')
   assert.equal(resolveNextOrderRetryMode(3, 'standard', true), 'standard')
+
+  assert.deepEqual(resolveOrderRetryPlan(1, 'await-fast', 0), { delayMs: 100, nextMode: 'standard', awaitCreation: true })
+  assert.deepEqual(resolveOrderRetryPlan(1, 'await-fast', 0.999999), { delayMs: 249, nextMode: 'standard', awaitCreation: true })
+  assert.deepEqual(resolveOrderRetryPlan(1, 'await-fast', 1), { delayMs: 249, nextMode: 'standard', awaitCreation: true })
+  assert.deepEqual(resolveOrderRetryPlan(1, 'await-fast', -1), { delayMs: 100, nextMode: 'standard', awaitCreation: true })
+  assert.deepEqual(resolveOrderRetryPlan(1, 'await-fast', Number.NaN), { delayMs: 100, nextMode: 'standard', awaitCreation: true })
+  assert.deepEqual(resolveOrderRetryPlan(2, 'await-fast', 0), { delayMs: 2000, nextMode: 'standard' })
 })
 
 test('quick recheck shifts only fresh Kafka empty-pending retries 1 and 2 on mocked clock and keeps limits', async t => {
@@ -1259,4 +1278,184 @@ test('quick recheck works on real wall clock and does not speed up failures', as
   assert.ok(failureTimes[1] - failureTimes[0] >= 950, `failure retry accelerated: ${failureTimes[1] - failureTimes[0]}`)
   assert.equal(failing.view.result.value.orderId, originalId)
   failing.lifetime.stop()
+})
+
+test('awaited fast recheck bounds jitter, keeps the 14-read cap, and preserves subsequent backoff', async t => {
+  for (const [rand, r1, r2, r3, r4] of [
+    [0, 100, 2000, 4000, 5000],
+    [0.999999, 249, 2499, 4499, 5499],
+  ]) {
+    await t.test(`rand=${rand}`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+      t.mock.method(Math, 'random', () => rand)
+      let buys = 0
+      const waits = []
+      const { view, lifetime } = fixture(t, {
+        buy: async () => { buys++; return kafkaReceipt },
+        result: async (_activity, id, _signal, session, wait) => {
+          assert.equal(id, originalId)
+          assert.equal(session.userId, '7')
+          waits.push(wait)
+          return waits.length === 1 ? { message: '订单尚未生成' } : null
+        },
+      }, undefined, false, true, true)
+      await view.buy()
+      await flush()
+      assert.equal(buys, 1)
+      assert.deepEqual(waits, [true])
+      t.mock.timers.tick(r1 - 1)
+      await flush()
+      assert.equal(waits.length, 1)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.deepEqual(waits, [true, true])
+      t.mock.timers.tick(r2 - 1)
+      await flush()
+      assert.equal(waits.length, 2)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.deepEqual(waits, [true, true, false])
+      t.mock.timers.tick(r3 - 1)
+      await flush()
+      assert.equal(waits.length, 3)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.deepEqual(waits, [true, true, false, false])
+      t.mock.timers.tick(r4 - 1)
+      await flush()
+      assert.equal(waits.length, 4)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.equal(waits.length, 5)
+      for (let i = 0; i < 15; i++) {
+        t.mock.timers.tick(5500)
+        await flush()
+      }
+      assert.equal(buys, 1)
+      assert.ok(waits.length > 5 && waits.length <= 14)
+      assert.equal(waits.filter(Boolean).length, 2)
+      lifetime.stop()
+    })
+  }
+})
+
+test('awaited fast recheck never fires on errors, non-empty results, cancellations, releases, recovery, or session changes', async t => {
+  const cases = [
+    ['error', async () => { throw new RequestFailure('boom', 500, 500) }, true],
+    ['rate-limit', async () => { throw new RequestFailure('too many', 429, 429) }, true],
+    ['auth-stop', async () => { throw new RequestFailure('forbidden', 403, 403) }, false],
+    ['awaiting-stock', async () => ({ orderId: originalId, orderStatus: 2, stockRestored: 0 }), true],
+    ['expired', async () => ({ receiptOrderId: originalId, releaseReason: 'RESERVATION_EXPIRED', message: '已释放' }), false],
+    ['wrong-order', async () => ({ orderId: 'other', orderStatus: 0 }), true],
+    ['partial-status', async () => ({ orderStatus: 0, message: 'pending' }), true],
+    ['error-envelope', async () => ({ code: 500, message: 'boom' }), true],
+  ]
+  for (const [name, respond, expectsRetry] of cases) {
+    await t.test(name, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+      t.mock.method(Math, 'random', () => 0)
+      let buys = 0
+      const waits = []
+      const { view, lifetime } = fixture(t, {
+        buy: async () => { buys++; return kafkaReceipt },
+        result: async (_activity, _id, _signal, _session, wait) => {
+          waits.push(wait)
+          return respond()
+        },
+      }, undefined, false, false, true)
+      await view.buy()
+      await flush()
+      assert.deepEqual(waits, [true])
+      if (!expectsRetry) {
+        t.mock.timers.tick(10_000)
+        await flush()
+        assert.deepEqual(waits, [true])
+        assert.equal(buys, 1)
+        lifetime.stop()
+        return
+      }
+      t.mock.timers.tick(999)
+      await flush()
+      assert.equal(waits.length, 1)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.deepEqual(waits, [true, false])
+      assert.equal(buys, 1)
+      lifetime.stop()
+    })
+  }
+
+  for (const action of ['manual', 'switch', 'dispose', 'deadline']) {
+    await t.test(`supersede-${action}`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+      t.mock.method(Math, 'random', () => 0)
+      let buys = 0
+      const waits = []
+      const { view, state, lifetime } = fixture(t, {
+        buy: async () => { buys++; return kafkaReceipt },
+        result: async (_activity, _id, _signal, _session, wait) => {
+          waits.push(wait)
+          return { message: '订单尚未生成' }
+        },
+      }, undefined, false, false, true)
+      await view.buy()
+      await flush()
+      assert.deepEqual(waits, [true])
+      if (action === 'manual') {
+        await view.query()
+        await flush()
+        assert.deepEqual(waits, [true, false])
+        t.mock.timers.tick(999)
+        await flush()
+        assert.equal(waits.length, 2)
+      } else if (action === 'switch') {
+        state.value = { ...initialScope, userId: '8', token: 'other' }
+        t.mock.timers.tick(5000)
+        await flush()
+        assert.deepEqual(waits, [true])
+      } else if (action === 'dispose') {
+        lifetime.stop()
+        t.mock.timers.tick(5000)
+        await flush()
+        assert.deepEqual(waits, [true])
+      } else {
+        t.mock.timers.setTime(Date.now() + 65_000)
+        t.mock.timers.tick(100)
+        await flush()
+        assert.deepEqual(waits, [true])
+        assert.match(view.notice.value, /订单尚未生成/)
+      }
+      assert.equal(buys, 1)
+      lifetime.stop()
+    })
+  }
+
+  await t.test('recovered-pending-confirmation-never-reuses-await', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    t.mock.method(Math, 'random', () => 0)
+    let receiptPolls = 0
+    const waits = []
+    const { view, lifetime } = fixture(t, {
+      buy: async () => ({ orderId: originalId, state: 'PENDING_CONFIRMATION', protocolVersion: 'redis-kafka-durable-v1' }),
+      receipt: async () => (++receiptPolls === 1
+        ? { orderId: originalId, state: 'PENDING_CONFIRMATION', protocolVersion: 'redis-kafka-durable-v1' }
+        : kafkaReceipt),
+      result: async (_activity, _id, _signal, _session, wait) => {
+        waits.push(wait)
+        return { message: 'pending' }
+      },
+    }, undefined, false, false, true)
+    await view.buy()
+    await flush()
+    t.mock.timers.tick(1000)
+    await flush()
+    assert.deepEqual(waits, [false])
+    t.mock.timers.tick(999)
+    await flush()
+    assert.equal(waits.length, 1)
+    t.mock.timers.tick(1)
+    await flush()
+    assert.deepEqual(waits, [false, false])
+    lifetime.stop()
+  })
 })

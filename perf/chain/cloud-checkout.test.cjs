@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, redisIssuanceForSmoke, setup, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { recordIntakeDecision, failedResponse, emptyOrderResponse, orderRetryDelay, retrySummary, retryTrace, quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, redisIssuanceForSmoke, setup, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 const redisSmokeEnv = {
   CHECKOUT_REDIS_ISSUANCE: 'true', GITHUB_ACTIONS: 'true', RUNNER_OS: 'Linux', RUNNER_ENVIRONMENT: 'github-hosted',
@@ -744,5 +744,110 @@ test('already delivered and unavailable orders never accelerate', async () => {
       return { claimId: '11', userCouponId: '11', state: label === 'claim' ? state : 'DELIVERED' };
     };
     assert.equal(await claim(send, '7', 1, 'original', null, async () => {}, { ready: Promise.resolve(null) }), '11');
+  }
+});
+
+test('explicit fast order recheck reuses awaitCreation once with bounded jitter only when waitForCreation is enabled', async t => {
+  const before = process.env.CHECKOUT_FAST_ORDER_RECHECK;
+  t.after(() => {
+    if (before === undefined) delete process.env.CHECKOUT_FAST_ORDER_RECHECK;
+    else process.env.CHECKOUT_FAST_ORDER_RECHECK = before;
+  });
+  const accepted = { orderId: '345', state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+    partition: 1, offset: 11, allocationToken: '1:1:1' };
+
+  process.env.CHECKOUT_FAST_ORDER_RECHECK = 'true';
+  const paths = [];
+  const sleeps = [];
+  let buys = 0;
+  const confirmed = await buy(async (op, url) => {
+    if (op === 'buy') { buys++; return accepted; }
+    paths.push(url);
+    return paths.length < 3 ? { message: 'pending' } : { orderId: '345' };
+  }, '5', 120, 'entry', true, async ms => sleeps.push(ms));
+  assert.equal(confirmed, accepted);
+  assert.equal(buys, 1);
+  assert.deepEqual(paths, [
+    '/api/seckill/result?activityId=5&orderId=345&awaitCreation=true',
+    '/api/seckill/result?activityId=5&orderId=345&awaitCreation=true',
+    '/api/seckill/result?activityId=5&orderId=345',
+  ]);
+  assert.equal(sleeps.length, 2);
+  assert.ok(sleeps[0] >= 100 && sleeps[0] < 250);
+  assert.ok(sleeps[1] >= 2000 && sleeps[1] < 2500);
+
+  const exhaustedPaths = [];
+  const exhaustedSleeps = [];
+  let exhaustedBuys = 0;
+  await assert.rejects(buy(async (op, url) => {
+    if (op === 'buy') { exhaustedBuys++; return accepted; }
+    exhaustedPaths.push(url);
+    return { message: 'pending' };
+  }, '5', 121, 'cap', true, async ms => exhaustedSleeps.push(ms)), /order_incomplete/);
+  assert.equal(exhaustedBuys, 1);
+  assert.equal(exhaustedPaths.length, 14);
+  assert.equal(exhaustedPaths.filter(u => u.includes('awaitCreation=true')).length, 2);
+  assert.equal(exhaustedSleeps.length, 13);
+  assert.ok(exhaustedSleeps[0] >= 100 && exhaustedSleeps[0] < 250);
+  assert.ok(exhaustedSleeps[1] >= 2000 && exhaustedSleeps[1] < 2500);
+  assert.ok(exhaustedSleeps[2] >= 4000 && exhaustedSleeps[2] < 4500);
+  assert.ok(exhaustedSleeps[3] >= 5000 && exhaustedSleeps[3] < 5500);
+
+  for (const invalid of [{ unknown: true }, { orderStatus: 0 }, [], false]) {
+    const fallbackPaths = [];
+    const fallbackSleeps = [];
+    await buy(async (op, url) => {
+      if (op === 'buy') return accepted;
+      fallbackPaths.push(url);
+      return fallbackPaths.length === 1 ? invalid : { orderId: '345' };
+    }, '5', 122, 'invalid', true, async ms => fallbackSleeps.push(ms));
+    assert.deepEqual(fallbackPaths, [
+      '/api/seckill/result?activityId=5&orderId=345&awaitCreation=true',
+      '/api/seckill/result?activityId=5&orderId=345',
+    ]);
+    assert.equal(fallbackSleeps.length, 1);
+    assert.ok(fallbackSleeps[0] >= 1000 && fallbackSleeps[0] < 1500);
+  }
+
+  await assert.rejects(buy(async op => op === 'buy' ? accepted : { orderId: '999' },
+    '5', 123, 'mismatch', true, assert.fail), /order_identity/);
+
+  const noWaitPaths = [];
+  const noWaitSleeps = [];
+  await buy(async (op, url) => {
+    if (op === 'buy') return accepted;
+    noWaitPaths.push(url);
+    return noWaitPaths.length === 1 ? { message: 'pending' } : { orderId: '345' };
+  }, '5', 124, 'nowait', false, async ms => noWaitSleeps.push(ms));
+  assert.deepEqual(noWaitPaths, [
+    '/api/seckill/result?activityId=5&orderId=345',
+    '/api/seckill/result?activityId=5&orderId=345',
+  ]);
+  assert.equal(noWaitSleeps.length, 2);
+  assert.ok(noWaitSleeps[0] >= 200 && noWaitSleeps[0] < 350);
+  assert.ok(noWaitSleeps[1] >= 1000 && noWaitSleeps[1] < 1500);
+
+  const recoveredPaths = [];
+  const recoveredSleeps = [];
+  await buy(async (op, url) => {
+    if (op === 'buy') return { ...accepted, state: 'PENDING_CONFIRMATION' };
+    if (op === 'admission') return accepted;
+    recoveredPaths.push(url);
+    return recoveredPaths.length === 1 ? { message: 'pending' } : { orderId: '345' };
+  }, '5', 125, 'recover', true, async ms => recoveredSleeps.push(ms));
+  assert.deepEqual(recoveredPaths, [
+    '/api/seckill/result?activityId=5&orderId=345',
+    '/api/seckill/result?activityId=5&orderId=345',
+  ]);
+  assert.equal(recoveredSleeps.length, 3);
+  assert.ok(recoveredSleeps[1] >= 200 && recoveredSleeps[1] < 350);
+  assert.ok(recoveredSleeps[2] >= 1000 && recoveredSleeps[2] < 1500);
+
+  for (let user = 1; user <= 64; user++) {
+    const seed = user * 31 + 19;
+    const fast = orderRetryDelay(0, seed, true, false);
+    const second = orderRetryDelay(1, seed, true, false);
+    assert.ok(fast >= 100 && fast < 250);
+    assert.ok(second >= 2000 && second < 2500);
   }
 });
