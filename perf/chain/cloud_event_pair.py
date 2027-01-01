@@ -20,10 +20,11 @@ PROFILES = {
     IDLE_PAIR: ('baseline', 'idle'),
     CREATED_PAIR: ('reuse', 'baseline'),
     INTAKE_PAIR: ('baseline', 'early'),
-    JIT_PAIR: ('tiered', 'baseline'),
+    JIT_PAIR: ('baseline', 'tiered'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items()}
 PROBES = (10, 20)
+JIT_CONDITIONING = (('primer', 5, 20),) * 4 + (('primer', 10, 30),)
 OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR, JIT_PAIR)
 CREATED_METRICS = ('sent', 'skipped', 'reused', 'acked')
 DENIAL_REASONS = ('urgent_cut', 'recent_cut', 'failures', 'severe_latency', 'hard_cap', 'reserve_exhausted')
@@ -77,8 +78,9 @@ def validate_arms(control, trial):
                 k: arm['application_compilation_flags'] for k in ('order', 'coupon', 'seckill', 'gateway')
             }, 'JVM flags differ between services')
             primers = [r for r in arm['stages'] if r['kind'] == 'primer']
-            require(len(primers) == 1 and primers[0]['verified_payments'] == primers[0]['planned'] == 300,
-                    'Incomplete JIT conditioning')
+            require(tuple((r['kind'], r['rate'], r['seconds']) for r in primers) == JIT_CONDITIONING
+                    and all(r['verified_payments'] == r['planned'] == r['rate'] * r['seconds']
+                            and not stage_stop_reasons(r) for r in primers), 'Incomplete JIT conditioning')
     if suite == IDLE_PAIR or suite in OBSERVED_PAIRS:
         require(control.get('background_order_flags') == cloud_background.settings(suite in OBSERVED_PAIRS)
                 and trial.get('background_order_flags') == cloud_background.settings(True), 'Unexpected background settings')
@@ -200,12 +202,13 @@ class EventTrial(WalletCapacityCheckout):
     def schedule(self):
         schedule = [s for s in super().schedule() if s[0] != 'probe' or s[1] in probe_rates(self.experiment)]
         if self.experiment == JIT_PAIR:
-            schedule.insert(schedule.index(('probe', 10, 30)), ('primer', 10, 30))
+            first_probe = schedule.index(('probe', 10, 30))
+            schedule[first_probe:first_probe] = JIT_CONDITIONING
         return schedule
 
     def settle_after(self, index, kind, rate, seconds, schedule):
         if self.experiment == JIT_PAIR and kind == 'primer':
-            self.settle('conditioning')
+            self.settle(f'conditioning-{index}')
         else:
             super().settle_after(index, kind, rate, seconds, schedule)
 

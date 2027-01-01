@@ -15,6 +15,7 @@ import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.OrderListItem;
 import com.mall.order.domain.dto.PaymentReceipt;
 import com.mall.order.domain.entity.SeckillOrder;
+import com.mall.order.job.OrderEventRelay;
 import com.mall.order.mapper.KafkaDurableRecordMapper;
 import com.mall.order.mapper.LocalPaymentMapper;
 import com.mall.order.mapper.SeckillOrderMapper;
@@ -56,9 +57,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
+import org.springframework.kafka.support.SendResult;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
@@ -69,6 +72,8 @@ import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
@@ -77,11 +82,14 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -1937,6 +1945,157 @@ class OrderServiceIntegrationIT {
             pool.shutdownNow();
             assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
         }
+    }
+
+    @Test
+    void outboxCreatedAckReuseAfterMysqlSkipLockedPreservesConcurrentPaidEvent(
+            @Autowired OrderEventRelay scheduled) throws Exception {
+        synchronized (scheduled) {
+            exerciseSkippedCreation(new Delivery(945201L, "outbox-reuse-skip"), 94581L, false);
+        }
+    }
+
+    @Test
+    void outboxCreatedAckProcessLossReplaysSafelyWithoutDuplicateDatabaseUpdate(
+            @Autowired OrderEventRelay scheduled) throws Exception {
+        synchronized (scheduled) {
+            exerciseSkippedCreation(new Delivery(945202L, "outbox-reuse-restart"), 94582L, true);
+        }
+    }
+
+    private void exerciseSkippedCreation(Delivery row, long activityId, boolean restart) throws Exception {
+        var sent = new CopyOnWriteArrayList<String>();
+        var failPaid = new AtomicBoolean();
+        var broker = recordingOutboxKafka(sent, failPaid);
+        var mapper = scopedOutboxMapper(Set.of(row.orderId()));
+        String created = CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED + ":" + activityId;
+        var first = new SimpleMeterRegistry();
+        var second = new SimpleMeterRegistry();
+        try {
+            insertPendingCreatedOrder(row, activityId, BigDecimal.TEN);
+            var relay = createOutboxRelay(mapper, broker, first);
+            try {
+                assertEquals(1.0, first.get("mall.order.outbox.created.reuse.enabled").gauge().value());
+                publishWhileOrderLocked(relay, row);
+                assertEquals(List.of(created), sent);
+                assertEquals(1, orderMapper.findOwned(row.orderId(), row.userId()).getEventFlags());
+                assertCreatedCounts(first, 1, 1, 0, 0);
+                if (restart) {
+                    relay.destroy();
+                    relay = createOutboxRelay(mapper, broker, second);
+                    relay.publishPending();
+                    assertEquals(List.of(created, created), sent);
+                    assertCreatedCounts(second, 1, 0, 0, 1);
+                    assertNull(paymentMapper.charge(row.userId(), row.orderId()));
+                    assertNull(paymentMapper.ledger(row.userId(), row.orderId()));
+                } else {
+                    assertEquals(1, orderMapper.pay(row.orderId(), row.userId()));
+                    assertEquals(3, orderMapper.findOwned(row.orderId(), row.userId()).getEventFlags());
+                    failPaid.set(true);
+                    relay.publishPending();
+                    assertEquals(2, orderMapper.findOwned(row.orderId(), row.userId()).getEventFlags());
+                    assertEquals(List.of(created), sent);
+                    assertCreatedCounts(first, 1, 1, 1, 1);
+                    failPaid.set(false);
+                    relay.publishPending();
+                    assertEquals(List.of(created, CommonConstant.MQ_TOPIC_ORDER_PAID + ":" + row.orderId()), sent);
+                }
+                relay.publishPending();
+                var cleared = orderMapper.findOwned(row.orderId(), row.userId());
+                assertEquals(0, cleared.getEventFlags());
+                assertEquals(restart ? 0 : 1, cleared.getStatus());
+                assertEquals(0, orderMapper.acknowledgeEvents(1, List.of(cleared)));
+                assertEquals(2, sent.size());
+                assertCreatedCounts(restart ? second : first, 1, restart ? 0 : 1, restart ? 0 : 1, 1);
+            } finally {
+                relay.destroy();
+            }
+        } finally {
+            first.close();
+            second.close();
+            broker.destroy();
+            deleteBatchPaymentOrders(row);
+        }
+    }
+
+    private void publishWhileOrderLocked(OrderEventRelay relay, Delivery row) throws Exception {
+        try (var holder = java.sql.DriverManager.getConnection(
+                MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword())) {
+            holder.setAutoCommit(false);
+            try (var query = holder.prepareStatement(
+                    "SELECT event_flags FROM seckill_order WHERE order_id=? AND user_id=? FOR UPDATE")) {
+                query.setString(1, row.orderId());
+                query.setLong(2, row.userId());
+                try (var result = query.executeQuery()) {
+                    assertTrue(result.next());
+                    assertEquals(1, result.getInt(1));
+                }
+                relay.publishPending();
+            } finally {
+                holder.rollback();
+            }
+        }
+    }
+
+    private static void assertCreatedCounts(MeterRegistry meters, int sent, int skipped, int reused, int acked) {
+        assertEquals((double) sent, meters.get("mall.order.outbox.created.sent").functionCounter().count());
+        assertEquals((double) skipped, meters.get("mall.order.outbox.created.skipped").functionCounter().count());
+        assertEquals((double) reused, meters.get("mall.order.outbox.created.reused").functionCounter().count());
+        assertEquals((double) acked, meters.get("mall.order.outbox.created.acked").functionCounter().count());
+    }
+
+    private void insertPendingCreatedOrder(Delivery order, long activityId, BigDecimal amount) {
+        insertBatchPaymentOrder(order, activityId, amount, amount);
+        jdbcTemplate.update(
+                "UPDATE seckill_order SET event_flags = 1, quantity = 1, stock_bucket = ? WHERE user_id = ? AND order_id = ?",
+                SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET, order.userId(), order.orderId());
+    }
+
+    private KafkaTemplate<String, Object> recordingOutboxKafka(List<String> sent, AtomicBoolean failPaid) {
+        return new KafkaTemplate<>(kafka.getProducerFactory()) {
+            @Override
+            public CompletableFuture<SendResult<String, Object>> send(String topic, String key, Object data) {
+                if (failPaid.get() && CommonConstant.MQ_TOPIC_ORDER_PAID.equals(topic)) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("paid send retry"));
+                }
+                return super.send(topic, key, data).whenComplete((result, error) -> {
+                    if (error == null) {
+                        sent.add(topic + ":" + key);
+                    }
+                });
+            }
+        };
+    }
+
+    private OrderEventRelay createOutboxRelay(SeckillOrderMapper mapper, KafkaTemplate<String, Object> broker,
+                                              MeterRegistry registry) {
+        var relay = new OrderEventRelay(mapper, broker, transactions, 512, 32);
+        var env = new MockEnvironment().withProperty("mall.order.outbox-reuse-created-ack", "true");
+        ReflectionTestUtils.invokeMethod(relay, "configureAcknowledgments", env);
+        ReflectionTestUtils.invokeMethod(relay, "bindMeters", registry);
+        return relay;
+    }
+
+    private SeckillOrderMapper scopedOutboxMapper(Set<String> orderIds) {
+        return (SeckillOrderMapper) Proxy.newProxyInstance(
+                SeckillOrderMapper.class.getClassLoader(),
+                new Class<?>[]{SeckillOrderMapper.class},
+                (proxy, method, args) -> {
+                    try {
+                        Object result = method.invoke(orderMapper, args);
+                        if (("pendingEventWindow".equals(method.getName()) || "pendingEvents".equals(method.getName()))
+                                && result instanceof List<?> rows) {
+                            return rows.stream()
+                                    .filter(SeckillOrder.class::isInstance)
+                                    .map(SeckillOrder.class::cast)
+                                    .filter(row -> orderIds.contains(row.getOrderId()))
+                                    .toList();
+                        }
+                        return result;
+                    } catch (InvocationTargetException error) {
+                        throw error.getCause();
+                    }
+                });
     }
 
     @Test

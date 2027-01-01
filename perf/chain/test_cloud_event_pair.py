@@ -42,8 +42,9 @@ class EventComparisonTest(unittest.TestCase):
     def test_jit_uses_matching_conditioning_and_reads_actual_application_arguments(self):
         t = pair.EventTrial.__new__(pair.EventTrial)
         t.experiment = pair.JIT_PAIR
-        self.assertEqual([('single', 1, 1), ('warmup', 5, 20), ('primer', 10, 30),
-                          ('probe', 10, 30), ('probe', 20, 30), ('probe', 40, 30)], t.schedule())
+        self.assertEqual([('single', 1, 1), ('warmup', 5, 20)] + [('primer', 5, 20)] * 4
+                         + [('primer', 10, 30), ('probe', 10, 30), ('probe', 20, 30), ('probe', 40, 30)], t.schedule())
+        self.assertEqual(('baseline', 'tiered'), pair.PROFILES[pair.JIT_PAIR])
         apps = {k: Mock(pid=i) for i, k in enumerate(('order', 'coupon', 'seckill', 'gateway'))}
         for tiered in (True, False):
             flags = [] if tiered else pair.lab.compilation_flags('smoke')

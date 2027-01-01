@@ -61,7 +61,7 @@ jobs:
           restore-keys: setup-java-${{ runner.os }}-${{ runner.arch }}-maven-
       - name: Verify the isolated MySQL, Redis and Kafka paths
         run: |
-          python3 -B scripts/ci_maven.py -B -ntp -pl mall-coupon-service -am -Dskip.ut=true -Djacoco.skip=true verify
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-coupon-service,mall-order-service -am -Dskip.ut=true -Djacoco.skip=true verify
           python3 -B - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as ET
@@ -70,6 +70,13 @@ jobs:
           if not any(t.get('name') == 'redisWalletPreservesOriginalGrantsAcrossAmbiguousDelivery' and t.find('skipped') is None
                      for r in runs for t in r.findall('testcase')):
               raise SystemExit('Required Redis grant recovery integration test did not run')
+          order_reports = Path('mall-order-service/target/failsafe-reports')
+          expected = {'outboxCreatedAckReuseAfterMysqlSkipLockedPreservesConcurrentPaidEvent',
+                      'outboxCreatedAckProcessLossReplaysSafelyWithoutDuplicateDatabaseUpdate'}
+          observed = {case.get('name').split('(')[0] for path in order_reports.glob('TEST-*.xml')
+                      for case in ET.parse(path).getroot().findall('testcase') if case.find('skipped') is None}
+          if not expected <= observed:
+              raise SystemExit('Required order relay integration tests did not run')
           PY
   issuance-models:
     if: github.event.repository.visibility == 'public'
