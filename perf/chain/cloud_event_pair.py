@@ -11,7 +11,7 @@ from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
     ACK_PAIR, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS,
-    HOLD_PAIRS, IDLE_PAIR, INTAKE_PAIR, JIT_PAIR, PAYMENT_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
+    HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, PAYMENT_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
@@ -34,6 +34,8 @@ PROFILES = {
     HOLD_PAIRS[1]: ('hold', 'baseline'),
     SUBMIT_PAIRS[0]: ('baseline', 'local'),
     SUBMIT_PAIRS[1]: ('local', 'baseline'),
+    INDEX_PAIRS[0]: ('baseline', 'omit'),
+    INDEX_PAIRS[1]: ('omit', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -79,6 +81,18 @@ def recovery_observation(delta, enabled):
     require(decisions['recovery_held'] == (decisions['recovery_pressure'] if enabled else 0),
             'Unverified payment recovery hold')
     return dict(intake=decisions, urgent=cuts)
+
+
+def index_evidence(row, omit):
+    delta = row['delta']
+    skipped = delta['wallet_eviction_omitted']
+    require(skipped >= 0 and (omit or skipped == 0) and delta['wallet_redis'] == 0
+            and delta['wallet_eviction_error'] == 0, 'Unexpected wallet index access or eviction')
+    evictions = row['timers']['coupon'].get('mall_coupon_lock_stage:post_commit_evict', {})
+    if row['kind'] == 'probe' and row['verified_payments'] == row['planned']:
+        require(evictions.get('count') == row['planned'] and (not omit or skipped >= row['planned']),
+                'Insufficient wallet eviction coverage')
+    return dict(omitted_users=skipped, lock_cleanup=evictions)
 
 
 def submit_evidence(row, local):
@@ -165,6 +179,8 @@ def validate_arms(control, trial):
                 require(arm.get('hold_recovery') == (arm['batch_profile'] == 'hold'), 'Changed payment recovery mode')
             if suite in SUBMIT_PAIRS:
                 require(arm.get('local_submit') == (arm['batch_profile'] == 'local'), 'Changed submit guard')
+            if suite in INDEX_PAIRS:
+                require(arm.get('omit_eviction') == (arm['batch_profile'] == 'omit'), 'Changed wallet index policy')
     if suite in FETCH_PAIRS:
         for arm, extended in ((control, False), (trial, True)):
             require(arm.get('coupon_flags') == coupon_fetch_flags(extended, suite in WALLET_FETCH),
@@ -233,6 +249,8 @@ def paired_rates(control, trial):
             mixed = data['batch_profile'] in ('batch', 'ack')
             require(row['batch_enabled'] == mixed, 'Swapped event observations')
             counts = row['event_counts']
+            if data['experiment'] in INDEX_PAIRS:
+                require(row.get('wallet_index') == index_evidence(row, data['omit_eviction']), 'Invalid wallet evidence')
             if data['experiment'] in SUBMIT_PAIRS:
                 require(row.get('submit_guard') == submit_evidence(row, data['local_submit']), 'Invalid submit evidence')
             if data['experiment'] in HOLD_PAIRS:
@@ -323,6 +341,8 @@ class EventTrial(WalletCapacityCheckout):
             self.data['hold_recovery'] = profile == 'hold'
         if suite in SUBMIT_PAIRS:
             self.data['local_submit'] = profile == 'local'
+        if suite in INDEX_PAIRS:
+            self.data['omit_eviction'] = profile == 'omit'
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -352,6 +372,8 @@ class EventTrial(WalletCapacityCheckout):
             options.extend(self.data['background_order_flags'])
         if self.experiment in (*FETCH_PAIRS, *PAYMENT_PAIRS) and service == 'coupon':
             options.extend(self.data['coupon_flags'])
+            if self.experiment in INDEX_PAIRS:
+                options.append('--mall.coupon.redis-wallet.omit-unused-index-eviction=' + str(self.data['omit_eviction']).lower())
         if self.experiment in HOLD_PAIRS and service == 'gateway':
             options.append('--mall.gateway.payment-priority.hold-recovery=' + str(self.data['hold_recovery']).lower())
         if self.experiment in OBSERVED_PAIRS:
@@ -389,6 +411,9 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_coupon_counters(self, payload):
         readings = super().observed_coupon_counters(payload)
+        if self.experiment in INDEX_PAIRS:
+            for outcome in ('eviction_omitted', 'eviction_error', 'redis'):
+                readings['wallet_' + outcome] = counter(payload, 'mall_cache_events', 'cache="wallet"', f'outcome="{outcome}"')
         if self.experiment in FETCH_PAIRS:
             readings.update(coupon_polls(payload))
         return readings
@@ -445,6 +470,8 @@ class EventTrial(WalletCapacityCheckout):
         qualified = self.data['passed']
         self.data['passed'] = False
         for row in self.data['stages']:
+            if self.experiment in INDEX_PAIRS:
+                row['wallet_index'] = index_evidence(row, self.data['omit_eviction'])
             if self.experiment in SUBMIT_PAIRS:
                 row['submit_guard'] = submit_evidence(row, self.data['local_submit'])
             if self.experiment in HOLD_PAIRS:

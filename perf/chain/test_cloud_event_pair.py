@@ -193,6 +193,28 @@ class EventComparisonTest(unittest.TestCase):
                     expected = (*expected, 80)
                 self.assertEqual(expected, pair.probe_rates(suite))
 
+    def test_omission_requires_direct_reads_and_measured_lock_cleanup(self):
+        for suite in pair.INDEX_PAIRS:
+            for arm in pair.PROFILES[suite]:
+                runner = pair.EventTrial.__new__(pair.EventTrial)
+                runner.experiment, runner.idle_pair = suite, True
+                runner.data = dict(coupon_flags=pair.coupon_fetch_flags(True), omit_eviction=arm == 'omit')
+                with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
+                    flags = runner.service_options('coupon', 'coupon', 23181)
+                self.assertEqual(pair.coupon_fetch_flags(True), flags[:-1])
+                self.assertEqual('--mall.coupon.redis-wallet.omit-unused-index-eviction=' + str(arm == 'omit').lower(), flags[-1])
+        delta = dict(wallet_eviction_omitted=4, wallet_redis=0, wallet_eviction_error=0)
+        timers = {'mall_coupon_lock_stage:post_commit_evict': dict(count=2, total_ms=1)}
+        row = dict(kind='probe', planned=2, verified_payments=2, timers=dict(coupon=timers), delta=delta)
+        self.assertEqual(4, pair.index_evidence(row, True)['omitted_users'])
+        with self.assertRaises(RuntimeError):
+            pair.index_evidence(row, False)
+        for change in (dict(wallet_eviction_omitted=1), dict(wallet_redis=1), dict(wallet_eviction_error=1)):
+            with self.assertRaises(RuntimeError):
+                pair.index_evidence(row | dict(delta=delta | change), True)
+        with self.assertRaises(RuntimeError):
+            pair.index_evidence(row | dict(timers=dict(coupon={})), True)
+
     def test_submit_comparison_requires_one_guard_and_signed_detail_per_completed_payment(self):
         timers = {}
         for stage, phases in pair.cloud_profile.PAYMENT_DETAILS.items():

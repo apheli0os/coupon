@@ -89,6 +89,7 @@ public class UserCouponCacheService {
     private final UserCouponMapper userCouponMapper;
     private final CacheReadMetrics metrics;
     private boolean directWalletReads;
+    private boolean omitUnusedIndexEviction;
     private enum ReadPath { DATABASE, CHECK_EMPTY }
 
     private final Cache<Long, ReadPath> readHints = Caffeine.newBuilder()
@@ -99,14 +100,20 @@ public class UserCouponCacheService {
     @Autowired
     void configureRedisWalletReads(Environment environment) {
         directWalletReads = environment.acceptsProfiles(Profiles.of("redis-wallet-trial"));
+        omitUnusedIndexEviction = directWalletReads && Boolean.TRUE.equals(
+                environment.getProperty("mall.coupon.redis-wallet.omit-unused-index-eviction", Boolean.class, false));
     }
 
     public List<UserCoupon> listUnusedCoupons(Long userId, LocalDateTime now) {
         if (userId == null) {
             return List.of();
         }
+        if (directWalletReads) {
+            metrics.wallet(Outcome.DIRECT);
+            return loadWallet(userId, now, null);
+        }
         ReadPath path = readHints.getIfPresent(userId);
-        if (directWalletReads || path == ReadPath.DATABASE) {
+        if (path == ReadPath.DATABASE) {
             metrics.wallet(Outcome.DIRECT);
             var current = loadWallet(userId, now, null);
             if (current.isEmpty()) {
@@ -174,6 +181,11 @@ public class UserCouponCacheService {
         if (userId == null) {
             return;
         }
+        if (omitUnusedIndexEviction) {
+            readHints.invalidate(userId);
+            metrics.wallet(Outcome.EVICTION_OMITTED);
+            return;
+        }
         try {
             evictIndex(userId);
         } catch (Exception e) {
@@ -226,6 +238,10 @@ public class UserCouponCacheService {
         }
         for (Long userId : valid) {
             readHints.invalidate(userId);
+        }
+        if (omitUnusedIndexEviction) {
+            metrics.wallet(Outcome.EVICTION_OMITTED, valid.size());
+            return;
         }
         try {
             if (!evictIndexBatch(valid)) {

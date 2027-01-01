@@ -1739,8 +1739,10 @@ class OrderServiceIntegrationIT {
             var outcomes = List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
             assertTrue(outcomes.contains(LocalPaymentTransactions.PostingAction.PUBLISH));
             assertTrue(outcomes.contains(LocalPaymentTransactions.PostingAction.ALREADY_PENDING));
-            assertEquals(ResultCode.ORDER_AMOUNT_MISMATCH.getCode(), assertThrows(BizException.class,
+            assertEquals(ResultCode.PARAM_ERROR.getCode(), assertThrows(BizException.class,
                     () -> channel.captureForDelivery(row.userId(), row.orderId(), new ConfirmedPayment(BigDecimal.ONE, null))).getCode());
+            assertEquals(ResultCode.ORDER_AMOUNT_MISMATCH.getCode(), assertThrows(BizException.class,
+                    () -> channel.captureForDelivery(row.userId(), row.orderId(), ConfirmedPayment.parse("12.31", "NONE"))).getCode());
             assertEquals(ResultCode.ORDER_NOT_FOUND.getCode(), assertThrows(BizException.class,
                     () -> channel.captureForDelivery(row.userId() + 1, row.orderId(), confirmed)).getCode());
             assertEquals(LocalPaymentTransactions.PostingAction.ALREADY_PENDING,

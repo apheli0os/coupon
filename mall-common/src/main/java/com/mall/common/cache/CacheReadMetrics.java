@@ -11,8 +11,8 @@ public final class CacheReadMetrics {
     public enum Outcome {
         LOCAL("local"), COALESCED("coalesced"), REMOTE("redis"), DATABASE("database"),
         EMPTY("empty"), READ_ERROR("read_error"), WRITE_ERROR("write_error"), DATABASE_ERROR("database_error"),
-        STALE_FILL("stale_fill"), EVICTION_ERROR("eviction_error"), LARGE("large"), INVALID("invalid"),
-        FALLBACK("fallback"), FALLBACK_BUSY("fallback_busy"), DIRECT("direct");
+        STALE_FILL("stale_fill"), EVICTION_ERROR("eviction_error"), EVICTION_OMITTED("eviction_omitted"),
+        LARGE("large"), INVALID("invalid"), FALLBACK("fallback"), FALLBACK_BUSY("fallback_busy"), DIRECT("direct");
 
         private final String label;
 
@@ -43,5 +43,11 @@ public final class CacheReadMetrics {
 
     public void wallet(Outcome event) {
         wallet.get(event).increment();
+    }
+
+    public void wallet(Outcome event, long count) {
+        if (count > 0) {
+            wallet.get(event).increment(count);
+        }
     }
 }
