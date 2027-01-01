@@ -702,6 +702,14 @@ def verify_catchup(row, arm):
             and isinstance(boundary, dict) and type(boundary.get('responseTurns')) is int
             and observed['yields'] == boundary['responseTurns'],
             'Missing or inconsistent client catchup evidence')
+    if 'final_flush' in observed:
+        flush = observed['final_flush']
+        require(bounded and isinstance(flush, dict)
+                and all(type(flush.get(k)) is int for k in ('missing', 'outstanding', 'before_us', 'after_us'))
+                and 0 <= flush['outstanding'] <= flush['missing'] <= 1536 and flush['missing'] > 0
+                and flush['before_us'] >= flush['after_us']
+                and type(row.get('planned')) is int and row.get('launched') == row['planned']
+                and flush['missing'] <= row['launched'], 'Invalid final write turn')
 
 
 def verify_startup(row):

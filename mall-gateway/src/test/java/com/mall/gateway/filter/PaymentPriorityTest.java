@@ -150,7 +150,8 @@ class PaymentPriorityTest {
     void pressureCountersUseDecisionTimeOccupancyAndKeepPaymentCapacity() {
         for (boolean hold : new boolean[]{true, false}) {
             var clock = new MockClock();
-            try (var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock)) {
+            var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock);
+            try {
                 var factory = factory(registry);
                 factory.configureRecoveryHold(hold);
                 factory.installPriority(new PaymentPriority("enforce", clock::monotonicTime, () -> 60));
@@ -198,6 +199,8 @@ class PaymentPriorityTest {
                 } finally {
                     running.forEach(Disposable::dispose);
                 }
+            } finally {
+                registry.close();
             }
         }
     }

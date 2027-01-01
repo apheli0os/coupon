@@ -1183,7 +1183,8 @@ test('bounded catchup still yields at 16 under high inflight and preserves 100ms
   let tailJumped = false;
   let tailSpins = 0;
   const tailRun = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
-    write(true);
+    if (user === first + 119999) process.nextTick(() => write(true));
+    else write(true);
     return accepted(user);
   }, () => tailClock, async delay => {
     if (!tailJumped && tailClock >= 29989) {
@@ -1200,6 +1201,9 @@ test('bounded catchup still yields at 16 under high inflight and preserves 100ms
   assert.equal(tailRun.stop, '');
   assert.equal(tailRun.samples.length, 120000);
   assert.equal(tailRun.writes.catchup.yields, 0);
+  assert.deepEqual(tailRun.writes.catchup.final_flush,
+    { missing: 1, outstanding: 0, before_us: 250, after_us: 250 });
+  assert.equal(tailRun.writes.observed, 120000);
   assert.equal(tailRun.writes.boundary.responseTurns, 0);
   assert.ok(tailSpins > 0);
   assert.equal(tailRun.writes.early + tailRun.writes.past_end, 0);
@@ -1229,9 +1233,31 @@ test('bounded catchup still yields at 16 under high inflight and preserves 100ms
   assert.equal(windowEnd.stop, 'scheduler');
   assert.equal(windowEnd.stop_at.reason, 'window_end');
   assert.equal(windowEnd.stop_at.remaining, 1);
+  assert.equal(windowEnd.writes.catchup.final_flush, undefined);
   assert.equal(windowEnd.samples.length, 119999);
   assert.equal(windowEnd.writes.catchup.yields, windowEnd.writes.boundary.responseTurns);
   assert.ok(windowEnd.samples.every(sample => sample[1] < 30000));
+});
+
+test('the final write turn cannot move a late write back inside the measured window', async () => {
+  let clock = 0;
+  const result = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    if (user === first + 119999) {
+      process.nextTick(() => {
+        clock = 30000.5;
+        write(true);
+      });
+    } else {
+      write(true);
+    }
+    return accepted(user);
+  }, () => clock, async delay => { clock += delay; }, async due => { clock = due; },
+  true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
+  assert.equal(result.stop, 'scheduler');
+  assert.deepEqual(result.stop_at, { reason: 'late_write', remaining: 0, past_end: 1 });
+  assert.deepEqual(result.writes.catchup.final_flush,
+    { missing: 1, outstanding: 0, before_us: 250, after_us: -500 });
+  assert.equal(result.writes.end_margin_us, -500);
 });
 
 test('bounded catchup is restricted to strict fixed 4000 probes and non-4000 omits catchup evidence', async () => {

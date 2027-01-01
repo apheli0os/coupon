@@ -910,6 +910,17 @@ class DirectWalletTest(unittest.TestCase):
         boundary = dict(responseTurns=7)
         trial.verify_catchup(dict(rate=4000, writes=dict(catchup=bounded, boundary=boundary)), 'catchup2p')
         trial.verify_catchup(dict(rate=4000, writes=dict(catchup=legacy, boundary=boundary)), 'prime2p')
+        flush = dict(missing=1, outstanding=0, before_us=250, after_us=-500)
+        full = dict(rate=4000, launched=120000, planned=120000,
+                    writes=dict(catchup=bounded | dict(final_flush=flush), boundary=boundary))
+        trial.verify_catchup(full, 'catchup2p')
+        for wrong in (dict(launched=119999), dict(planned=119999)):
+            with self.assertRaisesRegex(RuntimeError, 'Invalid final write turn'):
+                trial.verify_catchup(full | wrong, 'catchup2p')
+        for wrong in (dict(missing=0), dict(missing=1537), dict(outstanding=2), dict(after_us=300), dict(before_us=True)):
+            with self.assertRaisesRegex(RuntimeError, 'Invalid final write turn'):
+                trial.verify_catchup(full | dict(writes=dict(catchup=bounded | dict(final_flush=flush | wrong),
+                                                             boundary=boundary)), 'catchup2p')
         for rate in (10, 100, 1000):
             trial.verify_catchup(dict(rate=rate, writes=dict(boundary=boundary)), 'catchup2p')
             with self.assertRaises(RuntimeError):

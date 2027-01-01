@@ -532,6 +532,13 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     catchup.max_turn_ms = Math.max(catchup.max_turn_ms, milliseconds(Math.max(0, now() - turnStart)));
   }
   if (stop && timing) timing.close();
+  if (boundedCatchup && !stop && writes.observed < launched) {
+    const missing = launched - writes.observed;
+    const remaining = Math.floor((end - now()) * 1000);
+    await new Promise(resolve => process.nextTick(resolve));
+    catchup.final_flush = { missing, outstanding: launched - writes.observed, before_us: remaining,
+      after_us: Math.floor((end - now()) * 1000) };
+  }
   await Promise.all(pending);
   const cpu = process.cpuUsage(initialCpu);
   const finished = now();
