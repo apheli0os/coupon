@@ -894,11 +894,11 @@ jobs:
         if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey' && matrix.mode != 'merchant-drain' && !startsWith(matrix.mode, 'component-') && matrix.mode != 'checkout-paths' }}
         env:
           CHECKOUT_SECOND_STACK: ${{ (matrix.mode == 'priority-on' || matrix.mode == 'efficiency-workers') && 'true' || 'false' }}
-          WALLET_P0_ARM: ${{ matrix.arm }}
+          MATRIX_ARM: ${{ matrix.arm }}
         run: |
           if [[ "$SUITE" == component-wallet-checkout || "$SUITE" == component-wallet-trade || "$SUITE" == component-wallet-p0 ]]; then
             python3 -B -m unittest discover -s perf/chain -p test_cloud_wallet_checkout.py
-            python3 -B perf/chain/cloud_wallet_checkout.py --lanes ${{ matrix.lanes }}
+            WALLET_P0_ARM="$MATRIX_ARM" python3 -B perf/chain/cloud_wallet_checkout.py --lanes ${{ matrix.lanes }}
           else
             python3 -B perf/chain/cloud_checkout.py --mode "$MODE" --lanes ${{ matrix.lanes }}
           fi

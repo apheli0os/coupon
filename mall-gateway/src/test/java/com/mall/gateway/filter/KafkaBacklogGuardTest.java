@@ -46,6 +46,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -598,7 +601,7 @@ class KafkaBacklogGuardTest {
             assertEquals(0.0, value("covered", SALES));
             assertEquals(1.0, salesErrors());
 
-            when(salesAdmin.describeTopics(List.of(CREATED))).thenThrow(new IllegalStateException("sales broker down"));
+            doThrow(new IllegalStateException("sales broker down")).when(salesAdmin).describeTopics(List.of(CREATED));
             guard.refresh();
             awaitSalesIdle(guard);
             assertTrue(guard.admitting());
@@ -607,9 +610,10 @@ class KafkaBacklogGuardTest {
             assertEquals(0.0, metrics.get("mall.gateway.adaptive.kafka.sample.errors").counter().count());
 
             var emptySales = mock(DescribeTopicsResult.class);
-            when(emptySales.topicNameValues()).thenReturn(Map.of(CREATED,
-                    KafkaFuture.completedFuture(new TopicDescription(CREATED, false, List.of()))));
-            when(salesAdmin.describeTopics(List.of(CREATED))).thenReturn(emptySales);
+            doReturn(Map.of(CREATED,
+                    KafkaFuture.completedFuture(new TopicDescription(CREATED, false, List.of()))))
+                    .when(emptySales).topicNameValues();
+            doReturn(emptySales).when(salesAdmin).describeTopics(List.of(CREATED));
             guard.refresh();
             awaitSalesIdle(guard);
             assertTrue(guard.admitting());
@@ -647,13 +651,13 @@ class KafkaBacklogGuardTest {
         var salesCalls = new AtomicInteger();
         var stalled = new org.apache.kafka.common.internals.KafkaFutureImpl<TopicDescription>();
         var stalledResult = mock(DescribeTopicsResult.class);
-        when(stalledResult.topicNameValues()).thenReturn(Map.of(CREATED, stalled));
-        when(salesAdmin.describeTopics(List.of(CREATED))).thenAnswer(call -> {
+        doReturn(Map.of(CREATED, stalled)).when(stalledResult).topicNameValues();
+        doAnswer(call -> {
             salesThread.set(Thread.currentThread().getName());
             salesCalls.incrementAndGet();
             entered.countDown();
             return stalledResult;
-        });
+        }).when(salesAdmin).describeTopics(List.of(CREATED));
 
         var guard = observeGuard(orderAdmin, salesAdmin, "progressive", Duration.ofSeconds(10));
         refreshThreeTimes(guard);
@@ -692,11 +696,11 @@ class KafkaBacklogGuardTest {
             var entered = new CountDownLatch(1);
             var release = new CountDownLatch(1);
             var salesTopicResult = salesAdmin.describeTopics(List.of(CREATED));
-            when(salesAdmin.describeTopics(List.of(CREATED))).thenAnswer(call -> {
+            doAnswer(call -> {
                 entered.countDown();
                 release.await(2, TimeUnit.SECONDS);
                 return salesTopicResult;
-            });
+            }).when(salesAdmin).describeTopics(List.of(CREATED));
             guard.refresh();
             assertTrue(entered.await(2, TimeUnit.SECONDS));
             for (int i = 0; i < 3; i++) {
@@ -723,13 +727,13 @@ class KafkaBacklogGuardTest {
         stubStageBroker(slowSalesAdmin, CREATED, SALES, confirmed, 0, 1);
         var stalled = new org.apache.kafka.common.internals.KafkaFutureImpl<TopicDescription>();
         var stalledResult = mock(DescribeTopicsResult.class);
-        when(stalledResult.topicNameValues()).thenReturn(Map.of(CREATED, stalled));
-        when(slowSalesAdmin.describeTopics(List.of(CREATED))).thenReturn(stalledResult);
+        doReturn(Map.of(CREATED, stalled)).when(stalledResult).topicNameValues();
+        doReturn(stalledResult).when(slowSalesAdmin).describeTopics(List.of(CREATED));
         KafkaBacklogGuard timeoutGuard;
         try (var factory = mockStatic(Admin.class)) {
             factory.when(() -> Admin.create(anyMap())).thenReturn(fastOrderAdmin, slowSalesAdmin);
             timeoutGuard = new KafkaBacklogGuard("localhost:1", SQL, ORDERS, Duration.ofMillis(20),
-                    Duration.ofMillis(40), "sql-durable", false, timeoutMetrics,
+                    Duration.ofMillis(100), "sql-durable", false, timeoutMetrics,
                     "progressive", Duration.ofSeconds(3), 50, "observe");
         }
         try {
@@ -811,7 +815,7 @@ class KafkaBacklogGuardTest {
             refreshThreeTimes(guard);
             assertTrue(guard.admitting());
 
-            when(orderAdmin.describeTopics(List.of(SQL))).thenThrow(new IllegalStateException("order broker down"));
+            doThrow(new IllegalStateException("order broker down")).when(orderAdmin).describeTopics(List.of(SQL));
             guard.refresh();
             assertFalse(guard.admitting());
             assertEquals(-1.0, metrics.get("mall.gateway.adaptive.kafka.lag").gauge().value());
@@ -886,11 +890,11 @@ class KafkaBacklogGuardTest {
         }
         var description = new TopicDescription(topic, false, infos);
         var topics = mock(DescribeTopicsResult.class);
-        when(topics.topicNameValues()).thenReturn(Map.of(topic, KafkaFuture.completedFuture(description)));
-        when(client.describeTopics(List.of(topic))).thenReturn(topics);
+        doReturn(Map.of(topic, KafkaFuture.completedFuture(description))).when(topics).topicNameValues();
+        doReturn(topics).when(client).describeTopics(List.of(topic));
         owners.put(group, membership(group, topic, ConsumerGroupState.STABLE, partitions));
         var offsets = mock(ListConsumerGroupOffsetsResult.class);
-        when(offsets.partitionsToOffsetAndMetadata()).thenAnswer(call -> {
+        doAnswer(call -> {
             var result = new HashMap<TopicPartition, OffsetAndMetadata>();
             for (int part : partitions) {
                 if (position.get() >= 0) {
@@ -898,9 +902,9 @@ class KafkaBacklogGuardTest {
                 }
             }
             return KafkaFuture.completedFuture(result);
-        });
-        when(client.listConsumerGroupOffsets(group)).thenReturn(offsets);
-        when(client.describeConsumerGroups(anyCollection())).thenAnswer(call -> {
+        }).when(offsets).partitionsToOffsetAndMetadata();
+        doReturn(offsets).when(client).listConsumerGroupOffsets(group);
+        doAnswer(call -> {
             Map<String, KafkaFuture<ConsumerGroupDescription>> result = new HashMap<>();
             for (String name : call.<List<String>>getArgument(0)) {
                 if (owners.containsKey(name)) {
@@ -912,11 +916,11 @@ class KafkaBacklogGuardTest {
                 }
             }
             return new DescribeConsumerGroupsResult(result);
-        });
+        }).when(client).describeConsumerGroups(anyCollection());
         var previousClientTimestamp = new AtomicBoolean();
-        when(client.listOffsets(anyMap())).thenAnswer(call -> {
+        doAnswer(call -> {
             Map<TopicPartition, OffsetSpec> request = call.getArgument(0);
-            boolean timestampRead = request.values().iterator().next() instanceof OffsetSpec.TimestampSpec;
+            boolean timestampRead = !request.isEmpty() && request.values().iterator().next() instanceof OffsetSpec.TimestampSpec;
             boolean hardRead = timestampRead && previousClientTimestamp.getAndSet(timestampRead);
             if (!timestampRead) {
                 previousClientTimestamp.set(false);
@@ -930,7 +934,7 @@ class KafkaBacklogGuardTest {
                 results.put(partition, KafkaFuture.completedFuture(new ListOffsetsResultInfo(offset, 0, Optional.empty())));
             });
             return new ListOffsetsResult(results);
-        });
+        }).when(client).listOffsets(anyMap());
     }
 
     private double value(String metric, String group) {

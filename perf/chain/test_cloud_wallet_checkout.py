@@ -11,7 +11,7 @@ class WalletCheckoutTest(unittest.TestCase):
         def init(runner, stack, lanes, mode):
             runner.data = {}
             runner.app_environment = {}
-        with patch.dict(os.environ, dict(SUITE=trial.TRADE, GITHUB_ACTIONS='true', RUNNER_ENVIRONMENT='github-hosted')), \
+        with patch.dict(os.environ, dict(SUITE=trial.TRADE, GITHUB_ACTIONS='true', RUNNER_ENVIRONMENT='github-hosted'), clear=True), \
                 patch.object(trial, 'require_mode'), patch.object(trial.lab.Runner, '__init__', init):
             first = trial.WalletCheckout(None, 1, 'smoke')
             other = trial.WalletCheckout(None, 1, 'smoke')
@@ -156,10 +156,13 @@ class WalletCheckoutTest(unittest.TestCase):
                 (trial.P0, 'p0', 3),
                 (trial.TRADE, '', 4),
                 (trial.TRADE, 'p0', 1),
+                (trial.SUITE, 'p0', 1),
             ):
                 env = base_env | dict(SUITE=suite, WALLET_P0_ARM=arm)
                 with patch.dict(os.environ, env, clear=True), self.assertRaises(RuntimeError):
                     trial.WalletCheckout(stack, lanes, 'smoke')
+            with patch.dict(os.environ, base_env | dict(SUITE=trial.P0, WALLET_P0_ARM='p0'), clear=True):
+                trial.require_mode()
 
     def test_p0_partition_records_verify_base_lanes_slots_buckets_and_coverage(self):
         first = 510000000
