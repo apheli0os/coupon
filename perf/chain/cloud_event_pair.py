@@ -1,16 +1,26 @@
 import json
 import os
+import time
 from contextlib import ExitStack
 
+import cloud_background
 import cloud_checkout as lab
 import cloud_paths
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
-from cloud_wallet_capacity import ACK_PAIR, EVENT_PAIR, WalletCapacityCheckout, require_mode, stage_stop_reasons
+from cloud_wallet_capacity import ACK_PAIR, EVENT_PAIR, IDLE_PAIR, WalletCapacityCheckout, require_mode, stage_stop_reasons
 
 
-PROFILES = {EVENT_PAIR: ('baseline', 'batch'), ACK_PAIR: ('ack', 'baseline')}
+PROFILES = {EVENT_PAIR: ('baseline', 'batch'), ACK_PAIR: ('ack', 'baseline'), IDLE_PAIR: ('baseline', 'idle')}
+TRIALS = {EVENT_PAIR: 'batch', ACK_PAIR: 'ack', IDLE_PAIR: 'idle'}
 PROBES = (10, 20)
+
+
+def valid_offsets(offsets, empty, expected=0):
+    return (isinstance(offsets, dict) and set(offsets) == set(cloud_background.TOPICS)
+            and all(isinstance(offsets[k], list) and len(offsets[k]) == 8 and all(type(v) is int and v >= 0 for v in offsets[k])
+                    for k in cloud_background.TOPICS) and sum(offsets['legacy']) == sum(offsets['sql']) == 0
+            and (sum(offsets['current']) == 0 if empty else sum(offsets['current']) >= expected))
 
 
 def validate_arms(control, trial):
@@ -19,9 +29,20 @@ def validate_arms(control, trial):
         require(control.get(key) is not None and control[key] == trial.get(key), 'Mismatched event comparison: ' + key)
     suite = control.get('experiment')
     require(suite in PROFILES and trial.get('experiment') == suite and control['batch_profile'] == 'baseline'
-            and trial['batch_profile'] == ('ack' if suite == ACK_PAIR else 'batch'), 'Unexpected comparison arms')
+            and trial['batch_profile'] == TRIALS[suite], 'Unexpected comparison arms')
     require((control['outbox_wake_delay_ms'], trial['outbox_wake_delay_ms']) ==
-            (25, 25 if suite == ACK_PAIR else 75), 'Unexpected outbox delays')
+            (25, 75 if suite == EVENT_PAIR else 25), 'Unexpected outbox delays')
+    if suite == IDLE_PAIR:
+        require(control.get('background_order_flags') == cloud_background.settings(False)
+                and trial.get('background_order_flags') == cloud_background.settings(True), 'Unexpected background settings')
+        for arm in (control, trial):
+            idle, orders = arm.get('idle_consumers'), sum((r.get('final_counts') or {}).get('orders', 0) for r in arm['stages'])
+            act = idle.get('activity') if isinstance(idle, dict) else None
+            require(isinstance(idle, dict) and isinstance(idle.get('seconds'), (int, float)) and idle['seconds'] >= 4
+                    and isinstance(act, dict) and set(act) == set(cloud_background.GROUPS)
+                    and all(isinstance(act[k], dict) and type(act[k].get('fetch')) is int and act[k]['fetch'] > 0 for k in cloud_background.GROUPS)
+                    and valid_offsets(arm.get('empty_offsets'), True) and valid_offsets(arm.get('end_offsets'), False, orders),
+                    'Incomplete idle consumer or topic offset evidence')
 
 
 def event_counts(row):
@@ -50,15 +71,20 @@ def paired_rates(control, trial):
             require(row['cost_evidence']['complete'] and row['owner_result_reads'] >= row['paid'],
                     'Checkout observations or order owner reads incomplete')
             require(row['rate'] in PROBES and row['rate'] not in rates, 'Repeated or unexpected probe rate')
-            require(row['batch_enabled'] == (data['batch_profile'] != 'baseline'), 'Swapped event observations')
+            mixed = data['batch_profile'] in ('batch', 'ack')
+            require(row['batch_enabled'] == mixed, 'Swapped event observations')
             counts = row['event_counts']
             require(all(isinstance(v, int) and v > 0 for v in counts['commits'].values())
                     and (counts['outbox_commits'] or 0) > 0, 'Missing transaction observations')
             require((counts['sales_fast_rows'] > 0) == (data['batch_profile'] == 'batch'), 'Unexpected sales fast path')
-            require(not row['batch_enabled'] or counts['mixed_ack']['rounds'] > 0, 'Mixed writer not exercised')
+            require((counts['mixed_ack']['rounds'] > 0) == mixed, 'Mixed writer mismatch')
             require(0 < counts['ack_batches'] <= counts['ack_rows']
                     and 0 < counts['sales_entry_batches'] <= counts['sales_entry_messages']
                     and counts['sales_entry_messages'] >= row['paid'], 'Unverified event batches')
+            if data['experiment'] == IDLE_PAIR:
+                require(isinstance(row.get('consumer_seconds'), (int, float)) and row['consumer_seconds'] > 0
+                        and row.get('consumer_activity') == cloud_background.stage(row),
+                        'Incomplete background consumer observations')
             rates[row['rate']] = row
         return rates
 
@@ -82,8 +108,12 @@ class EventTrial(WalletCapacityCheckout):
         require(suite in PROFILES and profile in PROFILES[suite], 'Unknown event arm')
         self.experiment = suite
         self.arm = profile
-        self.enabled = profile != 'baseline'
+        self.enabled = profile in ('batch', 'ack')
+        self.idle_pair = suite == IDLE_PAIR
         super().__init__(stack)
+        if self.idle_pair:
+            self.data['background_order_flags'] = cloud_background.settings(profile == 'idle')
+            self.fetch_times = []
 
     def resolve_profile(self):
         return self.arm
@@ -94,11 +124,32 @@ class EventTrial(WalletCapacityCheckout):
     def schedule(self):
         return [s for s in super().schedule() if s[0] != 'probe' or s[1] in PROBES]
 
+    def service_options(self, service, name, port):
+        options = super().service_options(service, name, port)
+        if self.idle_pair and service == 'order':
+            options.extend(self.data['background_order_flags'])
+        return options
+
+    def launch(self):
+        super().launch()
+        if self.idle_pair:
+            self.phase('idle consumer baseline')
+            before, start = cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus')), time.monotonic()
+            time.sleep(4)
+            self.check_apps()
+            after = cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus'))
+            self.data.update(idle_consumers=cloud_background.idle(before, after, time.monotonic() - start),
+                             empty_offsets=cloud_background.observe_offsets(self.name))
+            self.save()
+
     def observed_order_counters(self, payload):
         values = super().observed_order_counters(payload)
         values.update(cloud_paths.mixed_ack_counts(payload, self.enabled))
         values.update(ack_batches=counter(payload, 'mall_order_outbox_ack_batches'),
                       ack_rows=counter(payload, 'mall_order_outbox_ack_rows'))
+        if self.idle_pair:
+            self.fetch_times.append(time.monotonic())
+            values.update(cloud_background.counters(payload))
         return values
 
     def counters(self):
@@ -115,12 +166,20 @@ class EventTrial(WalletCapacityCheckout):
         for row in self.data['stages']:
             row['sales_links'] = cloud_paths.verify_sales_links(
                 self.sql, row, row['final_counts']['orders'], row['verified_payments'])
+        if self.idle_pair:
+            self.phase('order topic isolation check')
+            self.data['end_offsets'] = cloud_background.observe_offsets(
+                self.name, sum(row['final_counts']['orders'] for row in self.data['stages']))
         self.data['passed'] = True
 
     def measure(self, index, kind, rate, seconds):
+        if self.idle_pair:
+            self.fetch_times.clear()
         row = super().measure(index, kind, rate, seconds)
-        row['batch_enabled'] = self.enabled
-        row['event_counts'] = event_counts(row)
+        row.update(batch_enabled=self.enabled, event_counts=event_counts(row))
+        if self.idle_pair:
+            require(len(self.fetch_times) == 2 and self.fetch_times[1] > self.fetch_times[0], 'Incomplete consumer interval')
+            row.update(consumer_seconds=round(self.fetch_times[1] - self.fetch_times[0], 3), consumer_activity=cloud_background.stage(row))
         return row
 
 
@@ -143,8 +202,7 @@ def main():
                 except Exception:
                     runner.diagnostics()
                     raise
-        trial = 'ack' if suite == ACK_PAIR else 'batch'
-        result['matched_rates'] = paired_rates(result['arms']['baseline'], result['arms'][trial])
+        result['matched_rates'] = paired_rates(result['arms']['baseline'], result['arms'][TRIALS[suite]])
         require(result['matched_rates'], 'No matched event cost sample')
         result.update(phase='finished', passed=True)
         print('Verified event comparison', result['matched_rates'], flush=True)

@@ -1,6 +1,8 @@
 import copy
 import unittest
+from unittest.mock import Mock, patch
 
+import cloud_background
 import cloud_event_pair as pair
 
 
@@ -68,3 +70,54 @@ class EventComparisonTest(unittest.TestCase):
         b['stages'].append(b['stages'][1])
         with self.assertRaises(RuntimeError):
             pair.paired_rates(a, b)
+
+    def test_idle_comparison_guards_compatibility_settings_eight_consumers_and_offsets(self):
+        def arm(ext):
+            d = {f'consumer_{k}_fetch_{i}': (2 if ext else 10) for k in cloud_background.GROUPS for i in range(8)}
+            data = sample(False) | dict(experiment=pair.IDLE_PAIR, batch_profile='idle' if ext else 'baseline', outbox_wake_delay_ms=25,
+                background_order_flags=cloud_background.settings(ext), empty_offsets={k: [0] * 8 for k in cloud_background.TOPICS},
+                idle_consumers=dict(seconds=4.1, activity={k: dict(fetch=8) for k in cloud_background.GROUPS}),
+                end_offsets=dict(legacy=[0] * 8, sql=[0] * 8, current=[38] * 8))
+            data['stages'][0]['final_counts'] = dict(orders=1)
+            data['stages'][1].update(final_counts=dict(orders=300), delta=d, consumer_seconds=30.5, consumer_activity=cloud_background.activity(d))
+            return data
+
+        self.assertEqual(('baseline', 'idle'), pair.PROFILES[pair.IDLE_PAIR])
+        a, b = arm(False), arm(True)
+        self.assertEqual([10], pair.paired_rates(a, b))
+        for change in [dict(background_order_flags=cloud_background.settings(False)), dict(outbox_wake_delay_ms=75), dict(batch_profile='batch'),
+                       dict(idle_consumers=dict(seconds=3.5, activity={k: dict(fetch=8) for k in cloud_background.GROUPS})),
+                       dict(empty_offsets=dict(legacy=[1] + [0] * 7, sql=[0] * 8, current=[0] * 8)),
+                       dict(end_offsets=dict(legacy=[0] * 8, sql=[1] + [0] * 7, current=[38] * 8)),
+                       dict(end_offsets=dict(legacy=[0] * 8, sql=[0] * 8, current=[10] * 8))]:
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                pair.paired_rates(a, b | change)
+        for mutate in [lambda d: d['stages'][1].update(batch_enabled=True), lambda d: d['stages'][1]['event_counts'].update(sales_fast_rows=1),
+                       lambda d: d['stages'][1]['event_counts']['mixed_ack'].update(rounds=1), lambda d: d['stages'][1]['delta'].pop('consumer_legacy_fetch_7'),
+                       lambda d: d['stages'][1]['consumer_activity']['sql'].update(fetch=1), lambda d: d['stages'][1].update(consumer_seconds=0),
+                       lambda d: d['stages'].append(copy.deepcopy(d['stages'][1]))]:
+            bad = copy.deepcopy(b)
+            mutate(bad)
+            with self.assertRaises(RuntimeError):
+                pair.paired_rates(a, bad)
+        t = pair.EventTrial.__new__(pair.EventTrial)
+        t.experiment, t.arm, t.enabled, t.idle_pair, t.name = pair.IDLE_PAIR, 'idle', False, True, 'checkout-abcdef012345'
+        t.ports, t.fetch_times, t.data = dict(order=23183), [], dict(background_order_flags=cloud_background.settings(True), stages=[])
+        t.phase, t.check_apps, t.save, t.sql = Mock(), Mock(), Mock(), Mock()
+        with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: ['--base=1']):
+            self.assertEqual(['--base=1', *cloud_background.settings(True)], t.service_options('order', 'order', 23183))
+            self.assertEqual(['--base=1'], t.service_options('seckill', 'seckill', 23182))
+        before = {f'consumer_{k}_fetch_{i}': 1 for k in cloud_background.GROUPS for i in range(8)}
+        after, empty, end = {k: v + 3 for k, v in before.items()}, {k: [0] * 8 for k in cloud_background.TOPICS}, dict(legacy=[0] * 8, sql=[0] * 8, current=[38] * 8)
+        with patch.object(pair.WalletCapacityCheckout, 'launch'), patch.object(pair.lab, 'fetch', return_value='m'), \
+                patch.object(pair.cloud_background, 'counters', side_effect=[before, after]), patch.object(pair.time, 'sleep'), \
+                patch.object(pair.cloud_background, 'observe_offsets', return_value=empty) as obs, patch.object(pair.time, 'monotonic', side_effect=[10.0, 14.5]):
+            t.launch()
+            obs.assert_called_once_with(t.name)
+            self.assertEqual((empty, 24), (t.data['empty_offsets'], t.data['idle_consumers']['activity']['legacy']['fetch']))
+        t.data['stages'] = [dict(final_counts=dict(orders=300), verified_payments=300)]
+        with patch.object(pair.WalletCapacityCheckout, 'run'), patch.object(pair.cloud_paths, 'verify_sales_links', return_value={}), \
+                patch.object(pair.cloud_background, 'observe_offsets', return_value=end) as end_obs:
+            t.run()
+            end_obs.assert_called_once_with(t.name, 300)
+            self.assertEqual((end, True), (t.data['end_offsets'], t.data['passed']))

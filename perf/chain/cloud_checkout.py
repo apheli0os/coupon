@@ -1132,7 +1132,7 @@ class Runner:
         result['mean_service_cores'] = {k: round((t - service_start[k]) / clk / elapsed, 3)
                                         for k, t in end_services.items()}
         if self.data.get('experiment') in ('component-wallet-cost', 'component-wallet-capacity',
-                                           'component-event-batch', 'component-event-ack'):
+                                           'component-event-batch', 'component-event-ack', 'component-event-idle'):
             record_service_cost(result, service_start, end_services, clk, elapsed)
         result['observed_compiler_cpu_ms'] = {}
         for service, app in self.apps.items():

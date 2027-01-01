@@ -147,6 +147,14 @@ def probe_row(
 
 
 class WalletCapacityCheckoutTest(unittest.TestCase):
+    def test_background_fetch_arm_keeps_event_writers_unchanged(self):
+        for target in ('order', 'seckill', 'coupon', 'gateway'):
+            self.assertEqual(cap.batch_profile_options('baseline', target),
+                             cap.batch_profile_options('idle', target))
+        with patch.dict(os.environ, dict(CHECKOUT_BATCH_PROFILE='idle'), clear=True):
+            with self.assertRaises(RuntimeError):
+                cap.resolve_batch_profile()
+
     def test_require_mode_schedule_and_batch_profile_validation(self):
         self.assertEqual(
             [
