@@ -78,4 +78,49 @@ class OrderQuoteContextTest {
         assertNull(service.issue(row, 7, "order-A"));
         metrics.close();
     }
+
+    @Test
+    void compactTokensEnforceSameWindowOwnershipTamperingAndRollingJwtCompatibility() {
+        var now = new AtomicLong(100_000);
+        var key = secret();
+        var metrics = new SimpleMeterRegistry();
+        var compactIssuer = new OrderQuoteContext(key, metrics, now::get, true);
+        var compactReader = new OrderQuoteContext(key, metrics, now::get, true);
+        var jwtIssuer = new OrderQuoteContext(key, metrics, now::get, false);
+        var jwtReader = new OrderQuoteContext(key, metrics, now::get, false);
+
+        String compact = compactIssuer.issue(owned(), 7, "order-A");
+        assertNotNull(compact);
+        org.junit.jupiter.api.Assertions.assertTrue(compact.startsWith("q1."));
+        var expected = new OrderQuoteContext.Price(new BigDecimal("120.40"), "商品:12-34", 9007199254740997L);
+        assertEquals(expected, compactReader.price(compact, 7, "order-A"));
+        assertNull(compactReader.price(compact, 8, "order-A"));
+        assertNull(compactReader.price(compact, 7, "order-a"));
+        assertNull(compactReader.price(compact, 7, "order-B"));
+        assertNull(new OrderQuoteContext(secret(), metrics, now::get, true).price(compact, 7, "order-A"));
+        assertNull(compactReader.price(compact.substring(0, compact.length() - 1) + (compact.endsWith("A") ? "B" : "A"), 7, "order-A"));
+        assertNull(compactReader.price("q1.bad", 7, "order-A"));
+        assertNull(compactReader.price("q1.a.b.c", 7, "order-A"));
+        assertNull(jwtReader.price(compact, 7, "order-A"));
+
+        now.set(99_999);
+        assertNull(compactReader.price(compact, 7, "order-A"));
+        now.set(102_999);
+        assertEquals(expected, compactReader.price(compact, 7, "order-A"));
+        now.set(103_000);
+        assertNull(compactReader.price(compact, 7, "order-A"));
+        now.set(100_000);
+
+        String jwt = jwtIssuer.issue(owned(), 7, "order-A");
+        assertEquals(expected, compactReader.price(jwt, 7, "order-A"));
+
+        var noMerchant = owned();
+        noMerchant.setMerchantId(null);
+        String noMerchantToken = compactIssuer.issue(noMerchant, 7, "order-A");
+        assertNull(compactReader.price(noMerchantToken, 7, "order-A").merchant());
+
+        assertEquals(2.0, metrics.get("mall.checkout.quote.context.compact").tag("action", "issued").counter().count());
+        assertEquals(3.0, metrics.get("mall.checkout.quote.context.compact").tag("action", "verified").counter().count());
+        metrics.close();
+    }
 }

@@ -67,6 +67,75 @@ class CaptureTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     runner.service_options('order', 'order', port)
 
+    def test_merchant_pair_retains_capture_limit_and_distinguishes_committed_wide_rows(self):
+        for suite, limits in module.MERCHANT_ARMS.items():
+            first = self.simulate(suite)
+            second = self.simulate(suite, first)
+            for report, limit in zip((first, second), limits):
+                self.assertEqual(limit, report['batch_limit'])
+                self.assertTrue(report['capture_assist'])
+                self.assertEqual(16, report['capture_batch_limit'])
+                self.assertEqual(2, report['capture_workers'])
+                item = second['comparison'][f'merchant-{limit}'][-1]['posting']
+                self.assertEqual(32 if limit == 32 else 0, item['large_rows'])
+                last = report['stages'][-1]
+                for changed in (dict(merchant_large_rows=33), dict(merchant_large_batches=2), dict(bulk_orders=1)):
+                    with self.assertRaises(RuntimeError):
+                        module.merchant_evidence(last | dict(delta=last['delta'] | changed), limit)
+            with self.assertRaises(RuntimeError):
+                module.verify_reference(first | dict(batch_limit=limits[1]), second)
+
+    def test_assist_arms_retain_one_or_two_workers_and_verify_actual_promotions(self):
+        for suite, maxima in module.ASSIST_ARMS.items():
+            first = self.simulate(suite)
+            second = self.simulate(suite, first)
+            for index, report in enumerate((first, second)):
+                enabled = maxima[index] == 2
+                self.assertEqual(enabled, report['capture_assist'])
+                self.assertEqual(maxima[index], report['capture_workers'])
+                key = 'assist' if enabled else 'single'
+                self.assertEqual(int(enabled), second['comparison'][key][-1]['assist']['starts'])
+                trial = object.__new__(module.DirectPayment)
+                trial.data = report | dict(buckets=1)
+                trial.lanes = 1
+                with patch.object(module.lab, 'PORTS', module.lab.listener_ports(bool(index))[0]):
+                    flags = trial.service_options('order', 'order', report['order_port'])
+                self.assertIn('--mall.order.payment.capture-assist=' + str(enabled).lower(), flags)
+                self.assertIn('--mall.order.payment.capture-workers=' + str(maxima[index]), flags)
+                last = report['stages'][-1]
+                for invalid in (-1, last['planned'] + 1):
+                    with self.assertRaises(RuntimeError):
+                        module.assist_evidence(last | dict(delta=dict(assist_starts=invalid)), enabled)
+                if enabled:
+                    with self.assertRaises(RuntimeError):
+                        module.assist_evidence(last, False)
+
+    def test_payment_submit_modes_change_only_guard_on_identically_observed_orders(self):
+        for suite, expected in module.SUBMIT_ARMS.items():
+            for second in (False, True):
+                runner = object.__new__(module.DirectPayment)
+                runner.lanes = 1
+                port = module.lab.listener_ports(second)[0]['order']
+                base = dict(workload='component-pay', batch_limit=16, buckets=1)
+                control = 'component-pay-poll' if second else 'component-pay-poll-reverse'
+                with patch.object(module.lab, 'PORTS', module.lab.listener_ports(second)[0]):
+                    runner.data = base | module.payment_arm(control, second)
+                    fixed = runner.service_options('order', 'order', port)
+                    runner.data = base | module.payment_arm(suite, second)
+                    actual = runner.service_options('order', 'order', port)
+                self.assertCountEqual(fixed + ['--mall.order.checkout-observation.enabled=true',
+                                              '--mall.submit.local-inflight=' + str(expected[second] == 'local').lower()], actual)
+            first = self.simulate(suite)
+            second = self.simulate(suite, first)
+            self.assertEqual(tuple(second['comparison']), expected)
+            last = first['stages'][-1]
+            with self.assertRaises(RuntimeError):
+                module.submit_evidence(last, expected[1])
+            with self.assertRaises(RuntimeError):
+                module.submit_evidence(last | dict(timers={}), expected[0])
+            with self.assertRaises(RuntimeError):
+                module.verify_reference(first | dict(submit_scope=expected[1]), second)
+
     def test_both_poll_orders_change_only_compatibility_settings(self):
         for suite, arms in [('component-pay-poll', ('default', 'long')),
                             ('component-pay-poll-reverse', ('long', 'default')),
@@ -170,6 +239,23 @@ class CaptureTest(unittest.TestCase):
         self.assertFalse(evidence['clean'])
         self.assertEqual((48, 49, 52), (evidence['captured'], evidence['merchant']['posted'], evidence['merchant']['records']))
         self.assertEqual((3, 9), (evidence['commits']['capture_batch']['count'], evidence['mysql_commits']))
+        actual = delta | dict(bulk_batches=2, bulk_orders=48, merchant_large_batches=1, merchant_large_rows=32)
+        ledger = 'mall_order_db_payment_commit:apply:ok'
+        timer = 'mall_order_payment_merchant_transaction'
+        observed = timers | {ledger: dict(count=3), timer: dict(count=3)}
+        batch = row | dict(delta=actual, timers=observed)
+        self.assertEqual(3, module.poll_evidence(batch, 32)['commits']['apply']['count'])
+        with self.assertRaises(RuntimeError):
+            module.poll_evidence(batch, 16)
+        for changed in ({ledger: dict(count=2)}, {timer: dict(count=2)}, {timer: dict(count=4)}):
+            with self.assertRaises(RuntimeError):
+                module.poll_evidence(batch | dict(timers=observed | changed), 32)
+        overloaded = row | dict(posted=1945, delta=delta | dict(poll_records=1945, bulk_batches=96, bulk_orders=1934,
+                                                               merchant_large_batches=57, merchant_large_rows=1671),
+                                timers=timers | {ledger: dict(count=107), timer: dict(count=107)})
+        self.assertEqual(107, module.poll_evidence(overloaded, 32)['commits']['apply']['count'])
+        with self.assertRaises(RuntimeError):
+            module.poll_evidence(overloaded | dict(timers=overloaded['timers'] | {ledger: dict(count=106)}), 32)
         for bad in [dict(row, delta=dict(delta, poll_records=48)), dict(row, delta=dict(delta, poll_merged=5)),
                     dict(row, timers={}), dict(row, delta=dict(delta, capture_batches=4))]:
             with self.assertRaises(RuntimeError):
@@ -284,6 +370,25 @@ class CaptureTest(unittest.TestCase):
                                         capture_batched=size, capture_large_batches=int(size > 0), capture_large_rows=size)
                 row['capture_evidence'] = module.capture_evidence(row, workers, width)
                 row['poll_evidence']['capture'] = row['capture_evidence']
+                if suite in module.MERCHANT_ARMS:
+                    limit = runner.data['batch_limit']
+                    large = int(limit == 32 and row['posted'] >= 32)
+                    batches = int(row['posted'] >= limit)
+                    row['delta'].update(merchant_large_batches=large, merchant_large_rows=large * 32,
+                                        bulk_batches=batches, bulk_orders=batches * limit)
+                    row['poll_evidence']['posting'] = module.merchant_evidence(row, limit)
+                if suite in module.ASSIST_TRIALS:
+                    row['delta']['assist_starts'] = int(runner.data['capture_assist'] and rate >= 80)
+                    row['poll_evidence']['assist'] = module.assist_evidence(row, runner.data['capture_assist'])
+                if suite in module.SUBMIT_ARMS:
+                    scope = runner.data['submit_scope']
+                    row['delta'].update(submit_local=0, submit_redis=0)
+                    row['delta']['submit_' + scope] = row['launched']
+                    row['timers'] = {'mall_checkout_phase:' + k: dict(count=row['launched'], total_ms=1)
+                                     for k in module.profile.PAY_PHASES}
+                    row['timers']['mall_checkout_phase:pay_total'] = dict(count=row['launched'], total_ms=len(module.profile.PAY_PHASES))
+                    row['timers']['mall_order_payment_capture_queue'] = dict(count=row['delta']['capture_queued'])
+                    row['poll_evidence']['submit'] = module.submit_evidence(row, scope)
             runner.data['stages'].append(row)
             return not stop
 
@@ -299,7 +404,10 @@ class CaptureTest(unittest.TestCase):
             stack.enter_context(patch.object(module.lab, 'check_host'))
             stack.enter_context(patch.object(module.lab, 'check_loopback'))
             stack.enter_context(patch.object(module.lab, 'until', side_effect=lambda check, *args: self.assertTrue(check())))
-            stack.enter_context(patch.object(module.lab, 'fetch', side_effect=[self.payload(1)] * 4 + [self.payload(2)]))
+            limit = module.MERCHANT_ARMS.get(suite, (16, 16))[second]
+            samples = [self.payload(i).replace('merchant_batch_limit 16', f'merchant_batch_limit {limit}')
+                       for i in (1, 1, 1, 1, 2)]
+            stack.enter_context(patch.object(module.lab, 'fetch', side_effect=samples))
             stack.enter_context(patch.object(module.time, 'monotonic', side_effect=[0, 4]))
             stack.enter_context(patch.object(module.time, 'sleep'))
             stack.enter_context(patch('builtins.print'))

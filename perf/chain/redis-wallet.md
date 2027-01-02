@@ -24,6 +24,30 @@
 
 ### 开窗预热与请求计时
 
+使用 `component-wallet-catchup` 和 `component-wallet-catchup-reverse` 可在同一台托管机上分别按两个顺序比较登记客户端的调度方式。每组先按每秒 1,000 名买家预热 30 秒，再尝试每秒 4,000 人的 30 秒与 60 秒固定窗口。旧版落后时每连续发起 16 个请求就让出执行权。候选在有余量时允许多发一段，最多连续 125 次。达到 16 次之后，每次发起前检查实际连续耗时和在途请求数。耗时达到 4 毫秒或在途达到 384 时，先让出执行权处理响应。被系统调度打断时，单段耗时可能超过 4 毫秒。
+
+核查 `writes.catchup`、实际发起量、最大发送延迟、服务提交时钟和最终核账。保留 100 毫秒停发条件、1,536 个在途上限和原窗口边界。少发、越窗或未完成两档都不能认定持续达标。调度选项只影响隔离发压客户端，不影响应用的限流或发券策略。
+
+候选组发出全部请求后，如果仍有尚未观察到的 HTTP 写出回调，会先让 Node 处理一次已排队的回调，再等待所有响应。可在 `writes.catchup.final_flush` 中核对回调前后未确认的写出数和距原窗口截止的微秒数。负数代表当次采样时刻已越过截止时间。仍使用各次真实写出回调的时间戳判定，任何一次越窗都会使该档失败。
+
+手动运行 `component-wallet-ladder` 可在单台隔离机器上检查有界追赶客户端与两分区交付的共同上限。先按每秒 10、100 和 1,000 人预热，再依次完成每秒 4,000 人的 30 秒和 60 秒窗口。只有全部合格才会继续尝试每秒 6,000 人 30 秒、8,000 人 30 秒和 10,000 人 15 秒。每段连续调度上限为每秒人数除以 32 向上取整，原来的 4 毫秒让出条件、在途阈值和窗口截止时间保持不变。
+
+用 `component-wallet-lanes` 和 `component-wallet-lanes-reverse` 在同一台机器分别比较原队列和两条本地合批队列。隔离环境下显式设置 `mall.coupon.redis-wallet.admission-lanes=2` 后，已缓存的活跃模板按买家编号奇偶分流。冷模板仍走原队列。命中缓存仅用于选择本地队列，每批仍在 Redis 中判断是否可发，并按原键识别重试。两条队列共用在途上限、库存和个人限领记录。保持 Kafka 两个交付分区、128 个 HTTP 工作线程与 16 个 JDBC 连接。删除该选项恢复单队列。
+
+核对 `admission_lanes` 和 `delta.secondary_entries`，确认第二条队列实际接收过请求。分别比较每批人数、排队时间、Redis 裁决时间、每千张券的事务数和从计划时刻到钱包提交的 P99。两条队列可以重叠等待网络响应，也可能将批次拆小。仅在同机同档核平后比较收益。
+
+用 `component-wallet-ramp` 检查突然升档的影响。它将原来每秒 1,000 人一档的预热替换为每秒 600、1,000、2,000、3,000 人各 30 秒，每档独立核账。后续五档、客户端在途限制和半秒到账要求保持一致。应同时报告通过的档位、首次停发原因、新建连接数和客户端延迟。两次运行使用不同托管机时，结果也包含机器差异。
+
+用 `component-wallet-reuse` 和 `component-wallet-reuse-reverse` 比较 Tomcat 每条 HTTP 连接最多服务 100 或 10,000 个请求。每次在同一台免费标准托管机上先后启动两个隔离栈，各自执行相同的逐级预热和阶梯。开始前用现有本机连接器探针核对券服务端口与实际生效的请求数上限。控制组和试验组都使用单队列和相同的连接池、在途上限、提交时钟。提高请求复用次数不会增加允许的同时连接数。
+
+比较 `writes.connections` 内新建和复用连接的数量、客户端 CPU、写出等待、半秒到账比例及窗口实际提交数。相同速率下仅增加连接复用仍可能无助于突发时的首次连接。重新选择原阶梯即可去掉此项实验配置。
+
+在逐级预热的 2,000 和 3,000 档，发起最后一笔后如有尚未收到的写出回调，客户端先处理一次已排队的回调，再收集所有响应。记录见 `writes.boundary.final_flush`。写出时间仍按回调真实发生时刻判定。即使最终全部落库，越窗一笔也不计为完整通过。
+
+每档核对 `wallet-catchup2p.json` 中原计划人数、实际 HTTP 写出、受理数、Redis 获配、钱包提交与积压。窗口到账 TPS 按 `wallet_clock.window_commits` 合计除以窗口秒数，半秒到账率按 `wallet_clock.planned_half` 除以原计划数。仅返回 PENDING 的登记响应不能计作到账。首个未合格档停止升级，保留前档证据。客户端未能按时写出全部请求时，本档不能用于推断服务端上限。
+
+使用 `component-wallet-servlet` 和 `component-wallet-servlet-reverse` 在两种顺序下对照 128 与 256 个 Tomcat 工作线程。两组均使用上述有界追赶策略和原始时窗。按每档开始前和结束后的实际线程上限与 JDBC 连接池指标核验配置，连接池固定 16。对照写出至服务端开始处理的耗时、HTTP 线程运行与排队时间、受理与到账时间、尾部排空和业务核账。这项实验只调整隔离实例的工作线程上限，生产默认不变。
+
 手动运行 `component-wallet-prime` 和 `component-wallet-prime-reverse` 分别比较先短预热或先加长预热。两组都只返回 PENDING，按每秒 10 次预热 30 秒、每秒 100 次检查 15 秒。加长组再用独立模板和买家按每秒 1,000 次登记 30 秒。预热也执行原有延迟、排空和守恒验收。两边正式档均为每秒 4,000 次、30 秒及 60 秒。新增流量也会预热发压器、数据库、连接与缓存，不能将变化全归因于 JIT。
 
 上述两组自动关联 POST 时钟。手动运行 `component-wallet-intake` 或反序时，另可勾选 `wallet_http_trace`，对照仅登记和等待到账。此时 Tomcat 只记录临时的数字序号、处理开始和结束毫秒值、HTTP 状态。仅在临时目录内按序号匹配写出回调、POST 返回和最终回执，再按券号关联钱包提交观测。日志及逐请求数据不上传。计时会引入额外开销，应当在同一观测配置下比较。
@@ -154,8 +178,23 @@ Lua 只给本次首次分配的返回值加 `NEW:` 前缀，Redis 存储的原�
 | `component-cancel` | 独立取消与返库 | 三笔原单，一笔支付，另两笔在关活动前后分别取消，核验销量、可售量和关后归还凭据 |
 | `component-recovery` | 已扣款但待入账的消息恢复 | 比较每轮处理 1 页与 4 页，并执行中断后入账验证 |
 | `component-wallet-trade` | 带网关领取新券、抢购、试算、绑券、支付、查询商户结果 | 逐单核对扣款、入账、核销、活动关闭和剩余商品。未付订单等到自然超时后再核验库存释放和解锁 |
+| `component-wallet-p0` | 同提交四组并行独立托管矩阵：旧策略 1 分区对照与 P0 新策略 1、4、8 分区受保护新券交易阶梯 | 复用 `redis-kafka-durable` 路由、同持久化与同阶梯，核验订单与秒杀实际分区数、消费组分配、每条订单回执分区归属、网关拒绝分类、支付保护、通知、到账及未付自然到期返库 |
+| `component-wallet-cost` | 同机单作业 4 分区 P0 栈三组交易成本对照：`plain`、`held`、`live` | 采样前经 `cost-setup` 预建场并在内存通过 stdin 传入驱动，`plain` 按原价 1.00 无券与 `'0'` 占位核账，`held` 计时前真实领券到账且计时不含领券，`live` 保持并行领券下单；完整档同时要求业务 `eligible` 与 `cost_evidence.complete` |
+| `component-wallet-cost-pair` | 同一 4 分区活动配置下比较转发查单和订单服务本地查单 | 三个场景均按每秒 10 人交替执行两轮，第二轮交换顺序。通过后才尝试每秒 20 人。对照和新路径都用真实网关、持久化和相同的付款核账。 |
 
 带保护阶梯先做单笔和每秒 5 人的预热，再从每秒 10 人起倍增，每档 30 秒，最多每秒 320 人、512 人在途。首个不可持续档停发，按原键补查的成交单独记录。只有付款、商户入账、核销、库存和客户端回执均通过校验的完整档位才可用于报告。单机多进程和同机三副本不能证明跨主机容灾。
+
+`component-wallet-p0` 仅以手动工作流触发，矩阵并行度为 4，单组超时 35 分钟，不改动默认分区配置，原有 `component-wallet-trade` 继续作为单分区旧策略入口独立可用。对照组保持 `--mall.gateway.payment-priority.mode=off` 与 `--mall.gateway.adaptive.kafka.sales-policy=enforce`，不传 `CHECKOUT_FAST_ORDER_RECHECK`；1、4、8 分区实验组启用 `--mall.gateway.payment-priority.mode=enforce`、`--mall.gateway.adaptive.kafka.sales-policy=observe` 并向驱动显式传入 `CHECKOUT_FAST_ORDER_RECHECK=true`。四组均在网关、订单、秒杀和券服务保持同等扣款并发硬上限、订单积压保护、单活动隔离与持久化。每档单独核验 `mall_order_kafka_durable_activity_partitions`、`mall_seckill_kafka_durable_activity_partitions`、消费组分区分配与 `seckill_kafka_durable_record` 的 Kafka 分区、槽位和库存桶归属，并记录网关各路由拒绝分类、订单与销量积压观测、`mall_gateway_payment_reserve_used_total` 测前测后差值（缺失时明确标注为 `missing`，差值为 0 仅表示未触发而不计作保护已触发）、发券/建单/入账通知以及未付订单自然到期后的返库与买家结果核账。
+
+`component-wallet-cost` 在单个标准 `ubuntu-latest` 托管作业内共享同一 4 分区 P0 栈（启用全部 P0 开关以及 `--mall.gateway.payment-observation.enabled=true` 和 `--mall.order.checkout-observation.enabled=true`，超时 35 分钟），依次执行三组单笔校验与 `5/s × 4s` 预热，再在 `10/s × 20s` 正序（`plain`、`held`、`live`）及满足洁净与非饱和条件时的 `20/s × 20s` 逆序（`live`、`held`、`plain`）下做同机对照。每组每档使用互不相交的买家、模板与活动；计时前由 `cost-setup` 建空 Redis A 模板与商品活动（`held` 经网关真实领券并排空等待全部到账），stdout JSON 仅驻留内存并原样经 stdin 传给 `journey`，不写入工件。`plain` 严格限定仅在 `component-wallet-cost` 内生效，按原价 1.00、零核销、零用户券与占位 `'0'` 核对支付、回放与未付到期返库；每档额外记录各 JVM 精确 CPU 毫秒 `service_cpu_ms`、`measured_seconds` 以及由 `checkout_cost_evidence(row)` 汇总的网关与订单分段成本。`cost_comparison` 的完整档同时校验业务 `eligible` 与 `cost_evidence.complete`，遇到拒绝、积压或业务核 CPU 饱和时停止升档，同时保留最高档观测、到期返库与买家结果证据。
+
+### 已知订单号的查单路径
+
+原路径由秒杀服务等待建单事件，再经内部 HTTP 查询订单库。候选路径复用同一网关读路由的鉴权、并发保护和熔断。网关只把指定版本、活动号、订单号且要求等待建单的 GET 请求交给订单服务。订单服务在事务提交后发出本进程唤醒信号，按登录买家、活动和订单号读库。信号只缩短等待。跨实例未收到通知时，等待到期仍会查库。未确认时不得上报订单成功。
+
+先在订单服务开启 `mall.order.result.await-creation=true`，如需复用试算上下文，还应开启 `mall.checkout.quote-context.enabled=true` 并配置与优惠券服务一致的独立上下文密钥。验证所有实例后再开启网关 `mall.gateway.committed-result.enabled=true`。前端同时开启 `VITE_SECKILL_AWAIT_CREATION` 和 `VITE_SECKILL_COMMITTED_RESULT` 时才附加 `resultVersion=2`。其余查询继续走秒杀服务。回退时先关闭网关开关，再停订单端新接口。没有库存迁移或新增数据库写入。
+
+对照按相邻同档成对采集。分别看实际订单服务本地结果读取计数、秒杀服务的 `findByActivity` 次数和原始结果请求数。比较 CPU 时使用四个业务 JVM 的进程时间增量除以核实成交数，包含编译和后台工作。顺序相反的两轮都完整通过，才比较其汇总结果。
 
 带券阶梯用独立的每轮临时报价密钥，只提供给秒杀和券服务。密钥不进入驱动或报告。启用订单首次等候、指定券试算、锁券合并读取、限额合并检查和商户合批。支付前仍按原订单、买家、券号和实付金额校验。Redis 使用 AOF always，独立建单实验使用 AOF everysec，二者不可直接相除计算收益。
 

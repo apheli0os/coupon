@@ -20,6 +20,16 @@ DirectBatchIdentity ==
     IN /\ {Key(group[p]) : p \in first} = allKeys
        /\ Cardinality(first) = Cardinality(allKeys)
 ASSUME DirectBatchIdentity
+RedisQueues(ids, hot, n) ==
+    [q \in 0..(n - 1) |-> {i \in ids : (IF i \in hot THEN Key(i) % n ELSE 0) = q}]
+SharedAdmissionBudget ==
+    \A ids, hot \in SUBSET Requests, n \in {1, 2} :
+        LET lanes == RedisQueues(ids, hot, n)
+            occupied == Cardinality(lanes[0]) + (IF n = 1 THEN 0 ELSE Cardinality(lanes[1]))
+        IN /\ occupied = Cardinality(ids)
+           /\ (occupied < MaxInflight <=> Cardinality(ids) < MaxInflight)
+           /\ \A i,j \in ids \cap hot : Key(i) = Key(j) => (i \in lanes[0] <=> j \in lanes[0])
+ASSUME SharedAdmissionBudget
 CollectionMin(enabled, striped, direct, synchronous) ==
     IF enabled /\ synchronous /\ (striped \/ direct) THEN 1 ELSE 2
 FirstArrivalIsolation ==

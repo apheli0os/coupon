@@ -30,10 +30,25 @@ final class GatewayAuthSigner {
     }
 
     String sign(long userId, String role, String merchantBinding, String jti, long expEpochSec, long issuedAtMs) {
-        String payload = userId + "|" + encode(role) + "|" + encode(merchantBinding) + "|" + encode(jti)
-                + "|" + expEpochSec + "|" + issuedAtMs;
-        String signed = "v1." + encode(payload);
-        return signed + "." + ENCODER.encodeToString(mac.get().doFinal(signed.getBytes(StandardCharsets.US_ASCII)));
+        String encodedRole = encode(role);
+        String encodedMerchant = encode(merchantBinding);
+        String encodedJti = encode(jti);
+        var payload = new StringBuilder(encodedRole.length() + encodedMerchant.length() + encodedJti.length() + 48);
+        payload.append(userId).append('|').append(encodedRole).append('|').append(encodedMerchant)
+                .append('|').append(encodedJti).append('|').append(expEpochSec).append('|').append(issuedAtMs);
+        String encodedPayload = ENCODER.encodeToString(payload.toString().getBytes(StandardCharsets.ISO_8859_1));
+        int signedLen = 3 + encodedPayload.length();
+        byte[] signedBytes = new byte[signedLen];
+        signedBytes[0] = 'v';
+        signedBytes[1] = '1';
+        signedBytes[2] = '.';
+        for (int i = 0; i < encodedPayload.length(); i++) {
+            signedBytes[3 + i] = (byte) encodedPayload.charAt(i);
+        }
+        String sig = ENCODER.encodeToString(mac.get().doFinal(signedBytes));
+        var out = new StringBuilder(signedLen + 1 + sig.length());
+        out.append("v1.").append(encodedPayload).append('.').append(sig);
+        return out.toString();
     }
 
     private static String encode(String value) {

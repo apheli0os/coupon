@@ -96,7 +96,7 @@ def start_observer(runner):
     return probe
 
 
-def buyer_outcomes(sql, row):
+def buyer_outcomes(sql, row, experiment=None):
     activity, template, first = cloud_expiry.cohort(row)
     records = sql(f"""
         SELECT COUNT(*), COALESCE(SUM(has_order),0), COALESCE(SUM(has_coupon),0),
@@ -115,19 +115,43 @@ def buyer_outcomes(sql, row):
     distinct, orders, coupons, both, invalid = map(int, records.split())
     counts = row['final_counts']
     paid = row['verified_payments']
+    cost_case = row.get('cost_case')
+    if experiment != 'component-wallet-cost':
+        require(cost_case is None, 'Cost case buyer outcomes are only valid for component-wallet-cost')
+    else:
+        require(cost_case in ('plain', 'held', 'live'), 'Unexpected cost case')
     prebound = row.get('scope') == 'bound-payment'
-    population = row['planned'] if prebound else row['launched']
+    held = experiment == 'component-wallet-cost' and cost_case == 'held'
+    plain = experiment == 'component-wallet-cost' and cost_case == 'plain'
+    population = row['planned'] if prebound or held else row['launched']
     if prebound:
         require(both == population and paid <= row['launched'] <= population, 'Incomplete bound payment population')
-    require(row['expiry_confirmed'] and not invalid and 0 <= paid <= both <= min(coupons, orders)
-            and orders == counts['orders'] and coupons == counts['wallet']
-            and orders + coupons - both == distinct <= population, 'Unreconciled parallel checkout outcomes')
+    if plain:
+        require(row['expiry_confirmed'] and not invalid and coupons == 0 and both == 0
+                and 0 <= paid <= orders == distinct <= row['launched']
+                and orders == counts['orders'] and counts['wallet'] == 0,
+                'Unreconciled plain checkout outcomes')
+    elif held:
+        require(row['expiry_confirmed'] and not invalid and coupons == distinct == row['planned']
+                and 0 <= paid <= both == orders <= row['launched'] <= row['planned']
+                and orders == counts['orders'] and coupons == counts['wallet'],
+                'Unreconciled held checkout outcomes')
+    else:
+        require(row['expiry_confirmed'] and not invalid and 0 <= paid <= both <= min(coupons, orders)
+                and orders == counts['orders'] and coupons == counts['wallet']
+                and orders + coupons - both == distinct <= population, 'Unreconciled parallel checkout outcomes')
     if orders > paid:
         recovery = row['unpaid_recovery']
         require(recovery['complete'] and recovery['returned'] == orders - paid and not recovery['still_locked']
                 and recovery['unlocked'] == row['settlement_states']['ledger']['locked'],
                 'Unreconciled unpaid checkout')
     unlaunched = row['planned'] - row['launched']
+    if plain:
+        return dict(paid=paid, both_unpaid=0, order_only=orders - paid, coupon_only=0,
+                    neither=row['launched'] - orders, not_launched=unlaunched)
+    if held:
+        return dict(paid=paid, both_unpaid=both - paid, order_only=0,
+                    coupon_only=row['launched'] - orders, neither=0, not_launched=unlaunched)
     return dict(paid=paid, both_unpaid=both - paid - (unlaunched if prebound else 0),
                 order_only=orders - both, coupon_only=coupons - both,
                 neither=population - distinct, not_launched=unlaunched)
@@ -449,8 +473,7 @@ def quote_counters(payload, enabled, outcomes):
     return counters
 
 
-def first_signal_counters(payload):
-    prefix = 'mall_seckill_creation_read_'
+def first_signal_counters(payload, prefix='mall_seckill_creation_read_'):
     require(lab.value(payload, prefix + 'extended_percent') == 100, 'Wrong initial order wait rollout')
     result = {}
     for name in ('selected', 'granted', 'timeout'):

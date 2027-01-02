@@ -175,4 +175,66 @@ class VerifiedIdentitiesTest {
         }
         return forwarded.get();
     }
+
+    @Test
+    void fastCryptoDirectJwtVerifiesHs256Hs384Hs512AndRejectsForgedOrMalformedTokens() {
+        var longSecret = "s".repeat(64);
+        var longKey = io.jsonwebtoken.security.Keys.hmacShaKeyFor(longSecret.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var fastFilter = new AuthGlobalFilter(longSecret, redis, internal, true, true, time::get);
+        var fastMeters = new SimpleMeterRegistry();
+        fastFilter.bindMeters(fastMeters);
+        when(redis.hasKey(blacklist)).thenReturn(Mono.just(false));
+
+        String hs256 = Jwts.builder().id(jti).claim("userId", 11).claim("role", "BUYER").claim("merchantBinding", "m-1")
+                .notBefore(new Date(100_000L)).expiration(new Date(107_000L)).signWith(longKey, Jwts.SIG.HS256).compact();
+        String hs384 = Jwts.builder().id(jti).claim("userId", "12").claim("role", " ")
+                .expiration(new Date(107_000L)).signWith(longKey, Jwts.SIG.HS384).compact();
+        String hs512 = Jwts.builder().id(jti).claim("userId", 13).claim("role", "ADMIN")
+                .notBefore(new Date(100_000L)).expiration(new Date(107_000L)).signWith(longKey, Jwts.SIG.HS512).compact();
+
+        HttpHeaders firstHeaders = send(fastFilter, hs256, null);
+        assertEquals("11", firstHeaders.getFirst("X-User-Id"));
+        assertEquals("BUYER", firstHeaders.getFirst("X-User-Role"));
+        assertNotNull(firstHeaders.getFirst(GatewayAuthSigner.HEADER));
+        send(fastFilter, hs256, null);
+
+        HttpHeaders secondHeaders = send(fastFilter, hs384, null);
+        assertEquals("12", secondHeaders.getFirst("X-User-Id"));
+        assertEquals("USER", secondHeaders.getFirst("X-User-Role"));
+
+        HttpHeaders thirdHeaders = send(fastFilter, hs512, null);
+        assertEquals("13", thirdHeaders.getFirst("X-User-Id"));
+        assertEquals("ADMIN", thirdHeaders.getFirst("X-User-Role"));
+
+        var encoder = java.util.Base64.getUrlEncoder().withoutPadding();
+        String noneAlg = encoder.encodeToString("{\"alg\":\"none\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                + "." + encoder.encodeToString("{\"userId\":11,\"jti\":\"x\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8)) + ".sig";
+        String critHeader = encoder.encodeToString("{\"alg\":\"HS256\",\"crit\":[\"exp\"]}".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                + "." + encoder.encodeToString("{\"userId\":11,\"jti\":\"x\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8)) + ".sig";
+        String tampered = hs512.substring(0, hs512.length() - 1) + (hs512.endsWith("A") ? "B" : "A");
+
+        for (String bad : java.util.List.of("not-a-jwt", "a.b", "a.b.c.d", "a b.c.d", noneAlg, critHeader, tampered)) {
+            send(fastFilter, bad, HttpStatus.UNAUTHORIZED);
+        }
+
+        String badUserId = Jwts.builder().id(jti).claim("userId", java.util.Map.of("k", "v"))
+                .expiration(new Date(107_000L)).signWith(longKey, Jwts.SIG.HS256).compact();
+        String badMerchant = Jwts.builder().id(jti).claim("userId", 11).claim("merchantBinding", 123)
+                .expiration(new Date(107_000L)).signWith(longKey, Jwts.SIG.HS256).compact();
+        String expired = Jwts.builder().id(jti).claim("userId", 11)
+                .expiration(new Date(99_000L)).signWith(longKey, Jwts.SIG.HS256).compact();
+        String premature = Jwts.builder().id(jti).claim("userId", 11)
+                .notBefore(new Date(101_000L)).expiration(new Date(107_000L)).signWith(longKey, Jwts.SIG.HS256).compact();
+        for (String bad : java.util.List.of(badUserId, badMerchant, expired, premature)) {
+            send(fastFilter, bad, HttpStatus.UNAUTHORIZED);
+        }
+
+        var shortFast = new AuthGlobalFilter("k".repeat(36), redis, internal, false, true, time::get);
+        send(shortFast, hs512, HttpStatus.UNAUTHORIZED);
+
+        assertEquals(1.0, fastMeters.get("mall.gateway.fast_crypto.enabled").gauge().value());
+        assertEquals(3.0, fastMeters.get("mall.gateway.identity.direct_verified").counter().count());
+        assertEquals(1.0, fastMeters.get("mall.gateway.identity.cache.hits").functionCounter().count());
+        fastMeters.close();
+    }
 }

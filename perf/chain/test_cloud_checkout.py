@@ -13,7 +13,7 @@ from cloud_checkout import ORDER_DRAIN_MS, refusing_traffic, RESULT_FAILURES, re
 from cloud_checkout import PAGE_RUNS, verify_page_observations, boot_plan, drain_ready, PAIRED_STACKS
 from cloud_checkout import EFFICIENCY_RUNS, efficiency_options, order_assignment, verify_delivery_pair
 from cloud_checkout import LAB_PORTS, listener_ports, check_lab_ports, BLOCK_CAUSES, GATE_ROUTES, pressure_counters, sample_routes
-from cloud_checkout import LAYOUT_RUNS, STACKED_RUNS, layout_buckets, outbox_wake_delay_ms, preparation_rate, pricing_flags, verify_posting_pair
+from cloud_checkout import LAYOUT_RUNS, STACKED_RUNS, activity_buckets, layout_buckets, outbox_wake_delay_ms, preparation_rate, pricing_flags, verify_posting_pair
 from cloud_checkout import record_checks, gateway_flags, identity_counters, verify_gateway_observation
 from cloud_checkout import capture_percent, capture_totals_match, repeated_input
 from cloud_checkout import evaluate_goal, first_identity, order_members, replica_evidence, replica_flags
@@ -696,3 +696,105 @@ class CloudCheckoutTest(unittest.TestCase):
         stats = profile.statement_snapshot(lambda _: rows)
         self.assertNotIn('unknown-value', str(stats))
         self.assertEqual(1, profile.statement_delta({}, stats)['mall_coupon:UPDATE:coupon_template']['mean_ms'])
+
+    def test_redis_wallet_activity_buckets_allow_one_four_and_eight_lanes_with_single_bucket(self):
+        for lanes in (1, 4, 8):
+            self.assertEqual(1, activity_buckets('smoke', lanes, True))
+        for mode, lanes in (('smoke', 2), ('smoke', 3), ('smoke', 16), ('target', 4), ('capacity', 8)):
+            with self.assertRaises(RuntimeError):
+                activity_buckets(mode, lanes, True)
+        self.assertEqual(8, activity_buckets('target', 8, False))
+        with self.assertRaises(RuntimeError):
+            activity_buckets('smoke', 4, False)
+
+    def test_four_lane_receipts_and_direct_priority_modes_are_verified(self):
+        receipts = [(i, i + 100, i + 900, (5 + i % 4) % 8, i, '1:1:1') for i in range(8)]
+        def valid(rows):
+            return match_receipts([tuple(map(str, row)) for row in rows], rows, 8, 0, 4)
+        self.assertTrue(valid(receipts))
+        self.assertFalse(valid(receipts[:-1] + [(7, 107, 907, 5, 7, '1:1:1')]))
+        self.assertFalse(valid(receipts[:-1] + [(7, 107, 907, 0, 3, '1:1:1')]))
+        self.assertEqual({}, priority_counters('mall_gateway_payment_priority_mode 0.0', 'off'))
+        enforced = '\n'.join([
+            'mall_gateway_payment_priority_mode 1.0',
+            'mall_gateway_payment_intake_percent 75.0',
+            'mall_gateway_adaptive_rejected_total{reason="payment_pressure",route="seckill-buy"} 3',
+            'mall_gateway_adaptive_would_reject_total{scope="payment_pressure",route="seckill-buy"} 0',
+            'mall_gateway_adaptive_rejected_total{reason="payment_pressure",route="coupon-claim"} 1',
+            'mall_gateway_adaptive_would_reject_total{scope="payment_pressure",route="coupon-claim"} 0',
+        ])
+        counts = priority_counters(enforced, 'enforce')
+        self.assertEqual(3, counts['seckill-buy_priority_shed'])
+        self.assertEqual(1, counts['coupon-claim_priority_shed'])
+        self.assertEqual(0, counts['seckill-buy_priority_observed'])
+
+    def test_plain_cost_reconciliation_and_is_plain_row_are_scoped_to_cost_experiment(self):
+        legacy = Runner.__new__(Runner)
+        legacy.data = dict(experiment='component-wallet-p0')
+        self.assertFalse(legacy.is_plain_row(dict(template='1', activity='2')))
+        with self.assertRaisesRegex(RuntimeError, 'component-wallet-cost'):
+            legacy.is_plain_row(dict(cost_case='plain'))
+        bare = Runner.__new__(Runner)
+        self.assertFalse(bare.is_plain_row(dict(template='1', activity='2')))
+        with self.assertRaisesRegex(RuntimeError, 'component-wallet-cost'):
+            bare.is_plain_row(dict(cost_case='plain'))
+        cost_runner = Runner.__new__(Runner)
+        cost_runner.lanes = 4
+        cost_runner.data = dict(experiment='component-wallet-cost')
+        self.assertTrue(cost_runner.is_plain_row(dict(cost_case='plain')))
+        self.assertFalse(cost_runner.is_plain_row(dict(cost_case='held')))
+        self.assertFalse(cost_runner.is_plain_row(dict(cost_case='live')))
+        with self.assertRaises(RuntimeError):
+            cost_runner.is_plain_row(dict(cost_case='unknown'))
+        queries = []
+        cost_runner.sql = lambda q: (queries.append(q), '')[1]
+        cost_runner.verified_payments(dict(activity='13', template='12', cost_case='plain'))
+        self.assertIn('o.coupon_id IS NULL', queries[0])
+        self.assertIn('o.pay_amount=1.00', queries[0])
+        self.assertIn('o.discount_amount=0', queries[0])
+        self.assertNotIn('user_coupon', queries[0])
+        self.assertNotIn('coupon_settlement', queries[0])
+
+        receipts = [(i, i + 100, '0', (5 + i % 4) % 8, i, '1:1:1') for i in range(4)]
+        found = [tuple(map(str, r)) for r in receipts]
+        self.assertTrue(match_receipts(found, receipts, 4, 0, 4, plain=True))
+        self.assertFalse(match_receipts(found, receipts, 4, 0, 4, plain=False))
+        self.assertFalse(match_receipts([(*found[0][:2], '99', *found[0][3:]), *found[1:]], receipts, 4, 0, 4, plain=True))
+
+        empty = settlement_summary('')
+        self.assertTrue(settlement_matches(empty, dict(settlements=0, wallet=0), 4, plain=True))
+        self.assertFalse(settlement_matches(empty, dict(settlements=1, wallet=0), 4, plain=True))
+        self.assertFalse(settlement_matches(empty, dict(settlements=0, wallet=1), 4, plain=True))
+
+        row = dict(kind='probe', paid=1, captured=1, planned=2, first=0,
+                   final_counts=dict(charges=2, postings=2, orders=2))
+        self.assertTrue(reconcile_postings(row, found[:2], receipts[:1], plain=True))
+        self.assertEqual(
+            [[1, '101', '0']],
+            recovery_identities(row, found[:2], receipts[:1], [[1, '101', '0']], plain=True),
+        )
+        with self.assertRaisesRegex(RuntimeError, 'placeholder'):
+            recovery_identities(row, found[:2], receipts[:1], [[1, '101', '901']], plain=True)
+        with self.assertRaises(RuntimeError):
+            cost_runner.data['experiment'] = 'component-wallet-p0'
+            cost_runner.run_driver(510000000, 1, 1, setup_payload='{}')
+
+    def test_audit_retries_verified_payments_within_deadline_until_async_settlement_finishes(self):
+        runner = Runner.__new__(Runner)
+        runner.lanes = 4
+        runner.redis_issuance = True
+        runner.data = dict(experiment='component-event-idle-converge')
+        row = dict(planned=2, paid=2, first=0, activity='1', template='2')
+        counts = dict(orders=2, charges=2, postings=2, issues=0, wallet=2, settlements=2,
+                      records=2, sold=2, stock=2, received=0, quota=2, closed=2,
+                      contributions=2, quarantine=0)
+        receipts = [(0, 'ord-0', '10', 0, 0, '1:1:1'), (1, 'ord-1', '11', 1, 0, '1:2:1')]
+        found = [tuple(map(str, item)) for item in receipts]
+        runner.accounting = lambda _: dict(counts)
+        calls = [found[:1], found]
+        runner.verified_payments = lambda _: calls.pop(0)
+        runner.inventory = lambda r, rec: True
+        with patch('cloud_checkout.time.sleep'):
+            self.assertTrue(runner.audit(row, receipts))
+        self.assertEqual(2, row['matched_receipts'])
+        self.assertEqual([], calls)

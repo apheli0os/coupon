@@ -6,16 +6,22 @@ import com.mall.common.ResultCode;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.common.metrics.BusinessMetrics;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PreDestroy;
 import jakarta.servlet.ServletRequest;
 import jakarta.servlet.ServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.aspectj.lang.ProceedingJoinPoint;
+import org.aspectj.lang.Signature;
 import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
+import org.aspectj.lang.reflect.MethodSignature;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
@@ -24,6 +30,7 @@ import org.springframework.validation.BindingResult;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -32,8 +39,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -45,10 +54,18 @@ import java.util.concurrent.TimeoutException;
 @Component
 public class NoDuplicateSubmitAspect {
 
+    private static final int MAX_METHOD_CACHE = 512;
     private static final ObjectMapper FALLBACK_MAPPER = new ObjectMapper().findAndRegisterModules();
     private static final DefaultRedisScript<Long> RELEASE_SCRIPT = new DefaultRedisScript<>(
             "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
             Long.class);
+    private static final ThreadLocal<MessageDigest> SHA_256 = ThreadLocal.withInitial(() -> {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm unavailable", e);
+        }
+    });
 
     private final ThreadPoolExecutor releases = new ThreadPoolExecutor(
             8, 8, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64), runnable -> {
@@ -59,6 +76,21 @@ public class NoDuplicateSubmitAspect {
     private final ObjectProvider<StringRedisTemplate> redisTemplateProvider;
     private final ObjectProvider<BusinessMetrics> metricsProvider;
     private final ObjectProvider<ObjectMapper> objectMapperProvider;
+    private final Set<String> inFlight = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Method, String> methodSignatures = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Boolean> scopedLocalFlags = new ConcurrentHashMap<>();
+    private volatile boolean localInFlight;
+    private volatile boolean fastCrypto;
+    private volatile Environment environment;
+    private volatile boolean redisCached;
+    private volatile StringRedisTemplate cachedRedisTemplate;
+    private volatile boolean metricsCached;
+    private volatile BusinessMetrics cachedMetrics;
+    private volatile boolean mapperCached;
+    private volatile ObjectMapper cachedObjectMapper;
+    private Counter localAdmitted;
+    private Counter scopedLocalAdmitted;
+    private Counter redisAdmitted;
 
     @Autowired
     public NoDuplicateSubmitAspect(
@@ -71,8 +103,50 @@ public class NoDuplicateSubmitAspect {
         this.objectMapperProvider = objectMapperProvider;
     }
 
+    @Autowired
+    void configureInFlight(@Value("${mall.submit.local-inflight:false}") boolean enabled, ObjectProvider<MeterRegistry> registries) {
+        localInFlight = enabled;
+        MeterRegistry registry = registries.getIfAvailable();
+        if (registry != null) {
+            localAdmitted = registry.counter("mall.submit.inflight.admitted", "scope", "local");
+            scopedLocalAdmitted = registry.counter("mall.submit.scoped.admitted", "scope", "local");
+            redisAdmitted = registry.counter("mall.submit.inflight.admitted", "scope", "redis");
+            registry.gauge("mall.submit.fast_crypto.enabled", this, aspect -> aspect.fastCrypto ? 1.0 : 0.0);
+        }
+    }
+
+    @Autowired(required = false)
+    void configureEnvironment(ObjectProvider<Environment> environments) {
+        environment = environments == null ? null : environments.getIfAvailable();
+        scopedLocalFlags.clear();
+    }
+
+    @Autowired
+    void configureFastCrypto(@Value("${mall.checkout.fast-crypto:false}") boolean enabled) {
+        fastCrypto = enabled;
+    }
+
     @Around("@annotation(noDuplicateSubmit)")
     public Object around(ProceedingJoinPoint joinPoint, NoDuplicateSubmit noDuplicateSubmit) throws Throwable {
+        boolean eligible = noDuplicateSubmit.allowLocalInFlight() && noDuplicateSubmit.unlockOnFinish();
+        String localProperty = noDuplicateSubmit.localProperty();
+        boolean scoped = StringUtils.hasText(localProperty);
+        boolean useLocal = eligible && (scoped ? isScopedLocalEnabled(localProperty) : localInFlight);
+        if (useLocal) {
+            String key = buildKey(joinPoint);
+            if (!inFlight.add(key)) {
+                throw duplicate(noDuplicateSubmit);
+            }
+            try {
+                Counter counter = scoped ? scopedLocalAdmitted : localAdmitted;
+                if (counter != null) {
+                    counter.increment();
+                }
+                return joinPoint.proceed();
+            } finally {
+                inFlight.remove(key);
+            }
+        }
         StringRedisTemplate redisTemplate = resolveRedisTemplate();
         if (redisTemplate == null) {
             return joinPoint.proceed();
@@ -88,14 +162,13 @@ public class NoDuplicateSubmitAspect {
             return joinPoint.proceed();
         }
         if (Boolean.FALSE.equals(acquired)) {
-            BusinessMetrics metrics = resolveMetrics();
-            if (metrics != null) {
-                metrics.recordDuplicateSubmitRejected();
-            }
-            throw new BizException(ResultCode.DUPLICATE_SUBMIT, noDuplicateSubmit.message());
+            throw duplicate(noDuplicateSubmit);
         }
         boolean release = noDuplicateSubmit.unlockOnFinish();
         try {
+            if (eligible && !scoped && Boolean.TRUE.equals(acquired) && redisAdmitted != null) {
+                redisAdmitted.increment();
+            }
             return joinPoint.proceed();
         } catch (Throwable ex) {
             release = true;
@@ -107,24 +180,80 @@ public class NoDuplicateSubmitAspect {
         }
     }
 
+    private boolean isScopedLocalEnabled(String propertyName) {
+        Environment env = environment;
+        if (env == null) {
+            return false;
+        }
+        return scopedLocalFlags.computeIfAbsent(propertyName, name -> env.getProperty(name, Boolean.class, false));
+    }
+
+    private BizException duplicate(NoDuplicateSubmit rule) {
+        BusinessMetrics metrics = resolveMetrics();
+        if (metrics != null) {
+            metrics.recordDuplicateSubmitRejected();
+        }
+        return new BizException(ResultCode.DUPLICATE_SUBMIT, rule.message());
+    }
+
     private StringRedisTemplate resolveRedisTemplate() {
+        if (fastCrypto) {
+            if (!redisCached) {
+                cachedRedisTemplate = redisTemplateProvider == null ? null : redisTemplateProvider.getIfAvailable();
+                redisCached = true;
+            }
+            return cachedRedisTemplate;
+        }
         return redisTemplateProvider == null ? null : redisTemplateProvider.getIfAvailable();
     }
 
     private BusinessMetrics resolveMetrics() {
+        if (fastCrypto) {
+            if (!metricsCached) {
+                cachedMetrics = metricsProvider == null ? null : metricsProvider.getIfAvailable();
+                metricsCached = true;
+            }
+            return cachedMetrics;
+        }
         return metricsProvider == null ? null : metricsProvider.getIfAvailable();
     }
 
     private ObjectMapper resolveObjectMapper() {
+        if (fastCrypto) {
+            if (!mapperCached) {
+                ObjectMapper bean = objectMapperProvider == null ? null : objectMapperProvider.getIfAvailable();
+                cachedObjectMapper = bean == null ? FALLBACK_MAPPER : bean;
+                mapperCached = true;
+            }
+            return cachedObjectMapper;
+        }
         ObjectMapper bean = objectMapperProvider == null ? null : objectMapperProvider.getIfAvailable();
         return bean == null ? FALLBACK_MAPPER : bean;
     }
 
     private String buildKey(ProceedingJoinPoint joinPoint) {
         String actor = resolveActor();
-        String method = joinPoint.getSignature().toLongString();
+        String method = resolveMethodSignature(joinPoint.getSignature());
         String digest = sha256(serializeArgs(joinPoint.getArgs()));
         return "idempotent:submit:" + actor + ":" + method + ":" + digest;
+    }
+
+    private String resolveMethodSignature(Signature signature) {
+        if (fastCrypto && signature instanceof MethodSignature methodSignature) {
+            Method method = methodSignature.getMethod();
+            if (method != null) {
+                String cached = methodSignatures.get(method);
+                if (cached != null) {
+                    return cached;
+                }
+                String value = signature.toLongString();
+                if (methodSignatures.size() < MAX_METHOD_CACHE) {
+                    methodSignatures.putIfAbsent(method, value);
+                }
+                return value;
+            }
+        }
+        return signature.toLongString();
     }
 
     private String resolveActor() {
@@ -170,6 +299,11 @@ public class NoDuplicateSubmitAspect {
     }
 
     private String sha256(String input) {
+        if (fastCrypto) {
+            MessageDigest digest = SHA_256.get();
+            digest.reset();
+            return HexFormat.of().formatHex(digest.digest(input.getBytes(StandardCharsets.UTF_8)));
+        }
         try {
             byte[] hash = MessageDigest.getInstance("SHA-256")
                     .digest(input.getBytes(StandardCharsets.UTF_8));

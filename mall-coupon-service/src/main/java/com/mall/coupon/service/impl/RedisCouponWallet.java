@@ -74,6 +74,10 @@ public final class RedisCouponWallet {
         kafka = publisher;
     }
 
+    boolean isHotActive(long template) {
+        return active.getIfPresent(template) != null;
+    }
+
     CouponTemplate forClaim(long template) {
         var known = active.getIfPresent(template);
         if (known != null) {

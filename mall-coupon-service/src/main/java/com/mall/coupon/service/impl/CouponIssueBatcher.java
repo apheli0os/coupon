@@ -5,6 +5,7 @@ import com.mall.common.trace.TraceIdSupport;
 import com.mall.coupon.service.impl.CouponIssueLedger.Acceptance;
 import com.mall.coupon.service.impl.CouponIssueLedger.Outcome;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -43,12 +44,14 @@ public final class CouponIssueBatcher {
     private DirectCouponWallet directWallet;
     private RedisCouponWallet redisWallet;
     private volatile int bucketCount = 1;
+    private volatile int redisAdmissionLanes = 1;
+    private Counter secondaryLaneEnqueued;
     private volatile long lingerNanos;
     private volatile boolean collectFirst;
     private int inflight;
     private int peakInflight;
 
-    private record LaneKey(long template, int bucket) { }
+    private record LaneKey(long template, int bucket, int admissionLane) { }
 
     public CouponIssueBatcher(CouponIssueLedger ledger, CouponIssueMetrics metrics,
                               int batchSize, int maxInflight, long queueTimeoutMillis) {
@@ -87,13 +90,34 @@ public final class CouponIssueBatcher {
 
     @Autowired(required = false)
     void configureRedisWallet(RedisCouponWallet wallet, DataSource source, Environment environment,
-                              StringRedisTemplate redis, RedissonClient redisson) {
+                              StringRedisTemplate redis, RedissonClient redisson, MeterRegistry registry) {
         wallet.pinSeedEpoch(RedisWalletTrial.requireIsolated(source, environment, redis, redisson, batchSize));
         redisWallet = wallet;
+        configureRedisAdmissionLanes(
+                environment.getProperty("mall.coupon.redis-wallet.admission-lanes", Integer.class, 1), registry);
     }
 
     RedisCouponWallet redisWallet() {
         return redisWallet;
+    }
+
+    void configureRedisAdmissionLanes(int lanes, MeterRegistry registry) {
+        if (lanes != 1 && lanes != 2) {
+            throw new IllegalArgumentException("mall.coupon.redis-wallet.admission-lanes must be 1 or 2");
+        }
+        secondaryLaneEnqueued = registry.counter("mall.coupon.redis.wallet.admission.secondary");
+        redisAdmissionLanes = lanes;
+        registry.gauge("mall.coupon.redis.wallet.admission.lanes", this,
+                batcher -> batcher.redisWallet != null && batcher.directWallet == null && batcher.bucketCount == 1
+                        ? batcher.redisAdmissionLanes : 1);
+    }
+
+    private LaneKey routeLane(long template, long buyer, int buckets) {
+        int bucket = buckets == 1 ? 0 : Math.floorMod(buyer, buckets);
+        int admissionLane = buckets == 1 && directWallet == null && redisAdmissionLanes == 2
+                && redisWallet != null && redisWallet.isHotActive(template)
+                ? Math.floorMod(buyer, 2) : 0;
+        return new LaneKey(template, bucket, admissionLane);
     }
 
     @Autowired(required = false)
@@ -152,8 +176,7 @@ public final class CouponIssueBatcher {
             }
         }
         int buckets = bucketCount;
-        int bucket = buckets == 1 ? 0 : Math.floorMod(buyer, buckets);
-        var laneKey = new LaneKey(template, bucket);
+        var laneKey = routeLane(template, buyer, buckets);
         var ticket = new Ticket(new Request(buyer, key, TraceIdSupport.currentOrNew()), null);
         if (enqueue(laneKey, ticket) == Position.REJECTED) {
             metrics.record("admission_overflow", 1);
@@ -191,7 +214,7 @@ public final class CouponIssueBatcher {
         if (workers == null) {
             throw new IllegalStateException("Asynchronous coupon admission is disabled");
         }
-        var laneKey = new LaneKey(template, Math.floorMod(buyer, bucketCount));
+        var laneKey = routeLane(template, buyer, bucketCount);
         var promise = new CompletableFuture<Acceptance>();
         var ticket = new Ticket(new Request(buyer, key, TraceIdSupport.currentOrNew()), promise);
         var position = enqueue(laneKey, ticket);
@@ -292,6 +315,9 @@ public final class CouponIssueBatcher {
             if (position == Position.FOLLOWER) {
                 pending = planNext(laneKey, lanes.get(laneKey));
             }
+        }
+        if (position != Position.REJECTED && laneKey.admissionLane() == 1) {
+            secondaryLaneEnqueued.increment();
         }
         if (pending != null) {
             pending.submit();

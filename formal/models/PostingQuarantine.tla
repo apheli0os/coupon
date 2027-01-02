@@ -2,9 +2,11 @@
 EXTENDS Naturals
 Neighbours == 1..2
 Partitions == 1..2
-VARIABLES evidence, ledger, persisted, offset, adjacent, due
-vars == <<evidence, ledger, persisted, offset, adjacent, due>>
+VARIABLES evidence, ledger, persisted, offset, adjacent, due, fetching
+delivery == <<evidence, ledger, persisted, offset, adjacent, due>>
+vars == <<delivery, fetching>>
 Init == /\ evidence \in {"ok","conflict","invalid"}
+        /\ fetching \in BOOLEAN
         /\ ledger = 0 /\ persisted = FALSE /\ offset = {} /\ adjacent = [i \in Neighbours |-> 0] /\ due = TRUE
 RejectQueue == /\ due /\ UNCHANGED vars
 Send == /\ due /\ due' = FALSE /\ UNCHANGED <<evidence,ledger,persisted,offset,adjacent>>
@@ -36,8 +38,14 @@ Commit == /\ Pending = {} /\ (persisted \/ ledger = 1)
           /\ UNCHANGED <<evidence,ledger,persisted,adjacent,due>>
 Repair == /\ persisted /\ evidence = "conflict" /\ evidence' = "ok"
           /\ UNCHANGED <<ledger,persisted,offset,adjacent,due>>
-Next == QuarantineFailure \/ ReplayUnconfirmedPoll \/ RejectQueue \/ Send \/ Retry \/ Post \/ ReplayLockedBatch \/ Isolate \/ NextRow \/ Commit \/ Repair
-Spec == Init /\ [][Next]_vars /\ WF_vars(Post) /\ WF_vars(Isolate) /\ WF_vars(NextRow) /\ WF_vars(Commit)
+DeliveryStep == QuarantineFailure \/ ReplayUnconfirmedPoll \/ RejectQueue \/ Send \/ Retry \/ Post \/ ReplayLockedBatch \/ Isolate \/ NextRow \/ Commit \/ Repair
+ReceivePoll == fetching /\ fetching' = FALSE /\ UNCHANGED delivery
+AfterReceive(action) == ~fetching /\ UNCHANGED fetching /\ action
+Next == ReceivePoll \/ AfterReceive(DeliveryStep)
+Spec == Init /\ [][Next]_vars /\ WF_vars(ReceivePoll)
+        /\ WF_vars(AfterReceive(Post)) /\ WF_vars(AfterReceive(Isolate))
+        /\ WF_vars(AfterReceive(NextRow)) /\ WF_vars(AfterReceive(Commit))
+NoCommitWhileFetching == fetching => offset = {} /\ ledger = 0 /\ ~persisted /\ Pending = Neighbours
 EvidenceRequired == offset # {} => Pending = {} /\ (persisted \/ ledger = 1)
 AtMostOnePosting == \A i \in Neighbours : adjacent[i] \in 0..1
 CommittedPostingsStayFinal ==

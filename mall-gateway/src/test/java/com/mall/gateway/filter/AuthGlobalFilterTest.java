@@ -24,8 +24,10 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -254,5 +256,99 @@ class AuthGlobalFilterTest {
         }).block();
         assertFalse(errCalled.get());
         assertEquals(HttpStatus.SERVICE_UNAVAILABLE, errEx.getResponse().getStatusCode());
+    }
+
+    @Test
+    void combinedTraceHeadersUseOnlyTheGeneratedIdForEverySubscription() {
+        var redis = mock(ReactiveStringRedisTemplate.class);
+        when(redis.hasKey("auth:jwt:blacklist:known")).thenReturn(Mono.just(false));
+        var auth = new AuthGlobalFilter(SECRET, redis, UUID.randomUUID().toString());
+        var trace = new TraceIdGlobalFilter(true, null);
+        String token = issueTokenWithJti(1001L, "USER", "known");
+        for (boolean anonymous : List.of(true, false)) {
+            var request = MockServerHttpRequest.get(anonymous ? "/api/auth/token" : "/api/orders/1")
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                    .header("X-User-Id", "9999").header("X-User-Role", "ADMIN")
+                    .header("X-Internal-Key", "foreign").header(GatewayAuthSigner.HEADER, "foreign").build();
+            var exchange = MockServerWebExchange.from(request);
+            var observed = new java.util.ArrayList<String>();
+            trace.filter(exchange, next -> {
+                assertSame(request, next.getRequest());
+                String id = next.getResponse().getHeaders().getFirst(TraceIdGlobalFilter.TRACE_ID_HEADER);
+                assertNotNull(id);
+                next.getResponse().getHeaders().set(TraceIdGlobalFilter.TRACE_ID_HEADER, "changed-response");
+                var marked = next.mutate().request(b -> b.header("tracestate", "external")
+                        .header("traceparent", "external").header("baggage", "external")).build();
+                return auth.filter(marked, forwarded -> Mono.fromRunnable(() -> {
+                    var headers = forwarded.getRequest().getHeaders();
+                    assertEquals(List.of(id), headers.get(TraceIdGlobalFilter.TRACE_ID_HEADER));
+                    for (String name : List.of("traceparent", "tracestate", "baggage", "X-Internal-Key")) {
+                        assertFalse(headers.containsKey(name));
+                    }
+                    assertEquals(anonymous ? null : List.of("1001"), headers.get("X-User-Id"));
+                    assertEquals(anonymous ? null : List.of("USER"), headers.get("X-User-Role"));
+                    if (anonymous) {
+                        assertNull(headers.getFirst(GatewayAuthSigner.HEADER));
+                    } else {
+                        assertNotNull(headers.getFirst(GatewayAuthSigner.HEADER));
+                        assertNotEquals("foreign", headers.getFirst(GatewayAuthSigner.HEADER));
+                    }
+                    observed.add(id);
+                })).repeat(1).then();
+            }).block();
+            assertEquals(2, observed.size());
+        }
+    }
+
+    @Test
+    void combinedTraceKeepsTheResponseIdButNeverForwardsRejectedRequests() {
+        var redis = mock(ReactiveStringRedisTemplate.class);
+        when(redis.hasKey("auth:jwt:blacklist:revoked")).thenReturn(Mono.just(true));
+        when(redis.hasKey("auth:jwt:blacklist:down")).thenReturn(Mono.error(new IllegalStateException()));
+        var trace = new TraceIdGlobalFilter(true, null);
+        var auth = new AuthGlobalFilter(SECRET, redis);
+        for (String jti : List.of("internal", "invalid", "revoked", "down")) {
+            String path = jti.equals("internal") ? "/api/orders/internal/by-activity" : "/api/orders/1";
+            String token = jti.equals("invalid") ? "invalid" : issueTokenWithJti(1L, "USER", jti);
+            var exchange = MockServerWebExchange.from(MockServerHttpRequest.get(path)
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).build());
+            trace.filter(exchange, next -> auth.filter(next, forwarded -> Mono.error(new AssertionError()))).block();
+            assertNotNull(exchange.getResponse().getHeaders().getFirst(TraceIdGlobalFilter.TRACE_ID_HEADER));
+            assertEquals(switch (jti) {
+                case "internal" -> HttpStatus.FORBIDDEN;
+                case "down" -> HttpStatus.SERVICE_UNAVAILABLE;
+                default -> HttpStatus.UNAUTHORIZED;
+            }, exchange.getResponse().getStatusCode());
+        }
+    }
+
+    @Test
+    void fastCryptoInternalPathGuardBlocksEncodedMatrixAndRawInternalSegments() {
+        var redis = mock(ReactiveStringRedisTemplate.class);
+        when(redis.hasKey("auth:jwt:blacklist:ok-jti")).thenReturn(Mono.just(false));
+        var auth = new AuthGlobalFilter(SECRET, redis, UUID.randomUUID().toString(), true, true, System::currentTimeMillis);
+        String token = issueTokenWithJti(1001L, "ADMIN", "ok-jti");
+
+        for (String blocked : List.of("/api/orders/internal/by-activity", "/api/orders/INTERNAL/x",
+                "/api/orders/internal;v=1/x", "/api/orders/%69nternal/x", "/api/orders//internal/x")) {
+            var exchange = MockServerWebExchange.from(MockServerHttpRequest.get(blocked)
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).build());
+            AtomicReference<Boolean> called = new AtomicReference<>(false);
+            auth.filter(exchange, ex -> {
+                called.set(true);
+                return Mono.empty();
+            }).block();
+            assertFalse(called.get());
+            assertEquals(HttpStatus.FORBIDDEN, exchange.getResponse().getStatusCode());
+        }
+
+        var allowed = MockServerWebExchange.from(MockServerHttpRequest.get("/api/orders/42/pay-confirmed")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).build());
+        AtomicReference<Boolean> ok = new AtomicReference<>(false);
+        auth.filter(allowed, ex -> {
+            ok.set(true);
+            return Mono.empty();
+        }).block();
+        assertTrue(ok.get());
     }
 }

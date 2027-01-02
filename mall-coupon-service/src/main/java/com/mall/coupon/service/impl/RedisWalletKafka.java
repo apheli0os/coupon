@@ -87,7 +87,10 @@ final class RedisWalletKafka {
     }
 
     @KafkaListener(id = LISTENER, topics = TOPIC, groupId = "coupon-wallet-grant-v1-group",
-            properties = {"max.poll.records=256", "fetch.min.bytes=4096", "fetch.max.wait.ms=8",
+            concurrency = "${mall.coupon.redis-wallet.concurrency:${spring.kafka.listener.concurrency:2}}",
+            properties = {"max.poll.records=256",
+                    "fetch.min.bytes=${mall.coupon.redis-wallet.fetch-min-bytes:4096}",
+                    "fetch.max.wait.ms=${mall.coupon.redis-wallet.fetch-max-wait-ms:8}",
                     "session.timeout.ms=12000", "heartbeat.interval.ms=3000"})
     public void onTasks(List<RedisWalletTask> tasks) {
         var grouped = new LinkedHashMap<Long, List<RedisWalletTask>>();

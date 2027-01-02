@@ -54,11 +54,13 @@ final class KafkaBacklogGuard {
     }
 
     private final Admin admin;
+    private final Admin salesAdmin;
     private final Clock clock;
     private final String topic;
     private final String group;
     private final Duration maxAge;
     private final BacklogAdmission.Mode policy;
+    private final BacklogAdmission.SalesPolicy salesPolicy;
     private final BacklogAdmission admission;
     private final long hardAgeMillis;
     private final Counter probeAllowed;
@@ -75,7 +77,22 @@ final class KafkaBacklogGuard {
 
     KafkaBacklogGuard(String bootstrap, String topic, String group, Duration maxAge,
                       Duration staleAfter, String mode, boolean peerEnabled, MeterRegistry metrics) {
-        this(bootstrap, topic, group, maxAge, staleAfter, mode, peerEnabled, metrics, "strict", Duration.ofSeconds(3), 50);
+        this(bootstrap, topic, group, maxAge, staleAfter, mode, peerEnabled, metrics,
+                "strict", Duration.ofSeconds(3), 50, "enforce");
+    }
+
+    KafkaBacklogGuard(String bootstrap, String topic, String group, Duration maxAge,
+                      Duration staleAfter, String mode, boolean peerEnabled, MeterRegistry metrics,
+                      String configuredPolicy, Duration hardAge, int limitedQps) {
+        this(bootstrap, topic, group, maxAge, staleAfter, mode, peerEnabled, metrics,
+                configuredPolicy, hardAge, limitedQps, "enforce");
+    }
+
+    KafkaBacklogGuard(String bootstrap, String topic, String group, Duration maxAge,
+                      Duration staleAfter, String mode, boolean peerEnabled, MeterRegistry metrics,
+                      String configuredPolicy, Duration hardAge, int limitedQps, String configuredSalesPolicy) {
+        this(bootstrap, topic, group, maxAge, staleAfter, mode, peerEnabled, metrics,
+                configuredPolicy, hardAge, limitedQps, configuredSalesPolicy, false);
     }
 
     @Autowired
@@ -90,8 +107,11 @@ final class KafkaBacklogGuard {
             MeterRegistry metrics,
             @Value("${mall.gateway.adaptive.kafka.policy:progressive}") String configuredPolicy,
             @Value("${mall.gateway.adaptive.kafka.hard-age:3s}") Duration hardAge,
-            @Value("${mall.gateway.adaptive.kafka.limited-qps:50}") int limitedQps) {
+            @Value("${mall.gateway.adaptive.kafka.limited-qps:50}") int limitedQps,
+            @Value("${mall.gateway.adaptive.kafka.sales-policy:enforce}") String configuredSalesPolicy,
+            @Value("${mall.gateway.adaptive.kafka.skip-caught-up-offsets:false}") boolean skipCaughtUpOffsets) {
         policy = BacklogAdmission.Mode.parse(configuredPolicy);
+        salesPolicy = BacklogAdmission.SalesPolicy.parse(configuredSalesPolicy);
         hardAgeMillis = hardAge.toMillis();
         if (maxAge.toMillis() <= 0 || staleAfter.toMillis() <= 0
                 || policy != BacklogAdmission.Mode.STRICT && hardAgeMillis <= maxAge.toMillis()) {
@@ -123,16 +143,27 @@ final class KafkaBacklogGuard {
         }
         this.maxAge = maxAge;
         this.staleAfterNanos = staleAfter.toNanos();
-        this.admin = Admin.create(Map.of(
-                AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap,
-                AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, "2000",
-                AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG, "1500"));
+        this.admin = Admin.create(adminConfig(bootstrap));
+        Admin secondary = this.admin;
+        if (salesPolicy == BacklogAdmission.SalesPolicy.OBSERVE) {
+            try {
+                secondary = Admin.create(adminConfig(bootstrap));
+            } catch (RuntimeException failure) {
+                this.admin.close(Duration.ofSeconds(1));
+                throw failure;
+            }
+        }
+        this.salesAdmin = secondary;
         boolean durableCreation = sqlTopic || durable && !LEGACY_TOPIC.equals(this.topic);
         String created = durableCreation ? "seckill-created-v2" : "seckill-order-created-topic";
-        delivery = new KafkaDeliveryMonitor(admin, this.topic, this.group, created, peerEnabled, metrics);
+        delivery = new KafkaDeliveryMonitor(admin, salesAdmin, this.topic, this.group, created, peerEnabled, metrics,
+                salesPolicy, skipCaughtUpOffsets);
         String policyName = policy.name().toLowerCase(java.util.Locale.ROOT);
         Gauge.builder("mall.gateway.adaptive.kafka.policy", this, guard -> 1)
                 .tag("mode", policyName).register(metrics);
+        String salesPolicyName = salesPolicy.name().toLowerCase(java.util.Locale.ROOT);
+        Gauge.builder("mall.gateway.adaptive.kafka.sales.policy", this, guard -> 1)
+                .tag("mode", salesPolicyName).register(metrics);
         Gauge.builder("mall.gateway.adaptive.kafka.candidate.qps", this, KafkaBacklogGuard::candidateLimit)
                 .register(metrics);
         probeAllowed = metrics.counter("mall.gateway.adaptive.kafka.probes", "decision", "allow", "mode", policyName);
@@ -238,25 +269,29 @@ final class KafkaBacklogGuard {
 
     @Scheduled(fixedDelayString = "${mall.gateway.adaptive.kafka.poll-ms}")
     void refresh() {
+        long now = clock.wallTime();
+        long cutoff = now - maxAge.toMillis();
         try {
             long started = clock.monotonicTime();
-            long now = clock.wallTime();
             Long hardCutoff = policy == BacklogAdmission.Mode.STRICT ? null : now - hardAgeMillis;
-            var snapshot = delivery.read(now - maxAge.toMillis(), hardCutoff, staleAfterNanos);
+            var snapshot = delivery.read(cutoff, hardCutoff, staleAfterNanos);
             Sample previous = sample;
             long completed = clock.monotonicTime();
             if (!isFresh(started, completed, staleAfterNanos)) {
                 delivery.invalidate();
                 failedSamples.increment();
                 sample = new Sample(0, -1, started, Map.of(), "stale");
+                delivery.observeSales(cutoff, staleAfterNanos);
                 return;
             }
+            boolean enforceSales = salesPolicy == BacklogAdmission.SalesPolicy.ENFORCE;
             boolean unhealthy = !snapshot.ready() || snapshot.hardStop() || !snapshot.covered()
-                    || snapshot.lag() < 0 || snapshot.salesLag() < 0;
+                    || snapshot.lag() < 0 || enforceSales && snapshot.salesLag() < 0;
             int healthy = nextHealthySamples(previous, unhealthy, completed, staleAfterNanos);
             var state = previous != null && isFresh(previous.measuredAt(), completed, staleAfterNanos)
                     ? previous.candidate() : BacklogAdmission.State.COLD;
-            var candidate = policy == BacklogAdmission.Mode.STRICT ? BacklogAdmission.State.COLD : state.next(snapshot, healthy);
+            var candidate = policy == BacklogAdmission.Mode.STRICT
+                    ? BacklogAdmission.State.COLD : state.next(snapshot, healthy, salesPolicy);
             sample = new Sample(healthy, snapshot.lag(), started, snapshot.partitionLag(), snapshot.reason(), candidate);
             for (int partition : snapshot.partitionLag().keySet()) {
                 if (observedPartitions.add(partition)) {
@@ -265,13 +300,22 @@ final class KafkaBacklogGuard {
                             .tag("partition", Integer.toString(partition)).register(metrics);
                 }
             }
+            delivery.observeSales(cutoff, staleAfterNanos);
         } catch (InterruptedException e) {
             invalidateSample();
             Thread.currentThread().interrupt();
         } catch (ExecutionException | java.util.concurrent.TimeoutException | RuntimeException e) {
             invalidateSample();
             LOG.debug("Could not refresh admission backlog sample for {}", topic, e);
+            delivery.observeSales(cutoff, staleAfterNanos);
         }
+    }
+
+    private static Map<String, Object> adminConfig(String bootstrap) {
+        return Map.of(
+                AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap,
+                AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, "2000",
+                AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG, "1500");
     }
 
     private void invalidateSample() {
@@ -308,8 +352,22 @@ final class KafkaBacklogGuard {
         return admin.listOffsets(request).all();
     }
 
+    boolean salesIdle() {
+        return delivery.salesIdle();
+    }
+
     @PreDestroy
     void close() {
-        admin.close(Duration.ofSeconds(1));
+        try {
+            delivery.close();
+        } finally {
+            try {
+                admin.close(Duration.ofSeconds(1));
+            } finally {
+                if (salesAdmin != admin) {
+                    salesAdmin.close(Duration.ofSeconds(1));
+                }
+            }
+        }
     }
 }

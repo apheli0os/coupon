@@ -3,7 +3,9 @@ package com.mall.common.seckill;
 import com.mall.common.message.SeckillOrderMessage;
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class KafkaDurableCredentialTest {
@@ -58,5 +60,26 @@ class KafkaDurableCredentialTest {
         SeckillOrderMessage badProtocol = signedMessage(1L, 1, 1);
         badProtocol.setAdmissionProtocol("redis-sharded");
         assertFalse(KafkaDurableCredential.verify(SECRET, badProtocol, 10));
+    }
+
+    @Test
+    void cachedMacProducesIdenticalSignaturesAndHandlesSecretRotation() {
+        String first = KafkaDurableCredential.sign(SECRET, 1001L, 1L, 2, 3, "ORD-1", 42L, "req-1");
+        String second = KafkaDurableCredential.sign(SECRET, 1001L, 1L, 2, 3, "ORD-1", 42L, "req-1");
+        assertEquals(first, second);
+
+        String rotatedSecret = "rotated-internal-service-secret-key-2026";
+        String rotated = KafkaDurableCredential.sign(rotatedSecret, 1001L, 1L, 2, 3, "ORD-1", 42L, "req-1");
+        assertNotEquals(first, rotated);
+
+        SeckillOrderMessage rotatedMsg = signedMessage(1L, 2, 3);
+        rotatedMsg.setOrderId("ORD-1");
+        rotatedMsg.setRequestKey("req-1");
+        rotatedMsg.setAllocationSignature(rotated);
+        assertTrue(KafkaDurableCredential.verify(rotatedSecret, rotatedMsg, 10));
+        assertFalse(KafkaDurableCredential.verify(SECRET, rotatedMsg, 10));
+
+        String backToOriginal = KafkaDurableCredential.sign(SECRET, 1001L, 1L, 2, 3, "ORD-1", 42L, "req-1");
+        assertEquals(first, backToOriginal);
     }
 }

@@ -48,8 +48,8 @@ Gap ==
   /\ previous' = 0 /\ cutAt' = 0 /\ raisedAt' = 0 /\ UNCHANGED limit
 
 PaymentStages ==
-    [start |-> "verified", verified |-> "authorized", authorized |-> "admission",
-     admission |-> "headers", headers |-> "complete", complete |-> "start"]
+    [start |-> "verified", verified |-> "decision", decision |-> "authorized", authorized |-> "admission",
+     admission |-> "routing", routing |-> "headers", headers |-> "complete", complete |-> "start"]
 ObservePayment ==
     /\ phase' \in {PaymentStages[phase], "start"}
     /\ UNCHANGED control
@@ -81,6 +81,37 @@ IntakeBounds ==
     /\ IntakePercent(limit, TRUE) \in 25..100
     /\ (limit >= Initial => IntakePercent(limit, TRUE) = 100)
     /\ \A other \in limit..Ceiling : IntakePercent(limit, TRUE) <= IntakePercent(other, TRUE)
+
+ProtectedLimit(current, healthy) ==
+    IF ~healthy THEN current
+    ELSE LET reserve == IF current \div 4 > 0 THEN current \div 4 ELSE 1
+         IN IF current + reserve > Ceiling THEN Ceiling ELSE current + reserve
+PaymentReserveBounds ==
+    /\ ProtectedLimit(limit, FALSE) = limit
+    /\ ProtectedLimit(limit, TRUE) \in limit..Ceiling
+    /\ (limit < Ceiling => ProtectedLimit(limit, TRUE) > limit)
+    /\ (limit = Ceiling => ProtectedLimit(limit, TRUE) = Ceiling)
+
+CutIntakePercent(current, ref, fresh) ==
+    IF ~fresh \/ current >= ref THEN 100
+    ELSE LET pct == (100 * current) \div ref IN IF pct < 25 THEN 25 ELSE pct
+PressureRecovery(current, held, urgent, ordinary) ==
+    LET initialShare == CutIntakePercent(current, Initial, TRUE)
+    IN IF urgent /\ held * 5 >= current * 4 /\ ordinary > initialShare THEN initialShare ELSE ordinary
+
+HoldPreservesCapacity ==
+    /\ \A active \in {0, limit - 1, limit, limit + 1}, urgent \in BOOLEAN, pct \in {25, 50, 75, 100} :
+         LET result == PressureRecovery(limit, active, urgent, pct)
+         IN /\ result \in 25..pct
+            /\ (result < pct => (urgent /\ active * 5 >= limit * 4 /\ limit < Initial))
+    /\ PressureRecovery(5, 4, TRUE, 71) = 50
+    /\ PressureRecovery(5, 3, TRUE, 71) = 71
+
+CutIntakeBounds ==
+    \A ref \in Initial..Ceiling :
+        /\ CutIntakePercent(limit, ref, FALSE) = 100
+        /\ CutIntakePercent(limit, ref, TRUE) \in 25..100
+        /\ (limit >= ref => CutIntakePercent(limit, ref, TRUE) = 100)
 
 AllowClaimWait(samples, age, faults, ms) ==
   /\ samples >= 20 /\ age < 2 /\ faults = 0

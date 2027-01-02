@@ -48,6 +48,7 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
     private final LongSupplier clock;
     private final ReactiveStringRedisTemplate redisTemplate;
     private final GatewayAuthSigner signer;
+    private final boolean fastCrypto;
     private CheckoutRedisRateLimiter checkoutLimiter;
 
     @Autowired(required = false)
@@ -69,7 +70,8 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
             ObjectProvider<ReactiveStringRedisTemplate> redisProvider, Environment environment,
             @Value("${mall.internal.key:}") String internalKey) {
         this(configuredSecret(secret, environment.getActiveProfiles()), redisProvider.getIfAvailable(), internalKey,
-                environment.getProperty("mall.gateway.identity-cache.enabled", Boolean.class, false), System::currentTimeMillis);
+                environment.getProperty("mall.gateway.identity-cache.enabled", Boolean.class, false),
+                environment.getProperty("mall.checkout.fast-crypto", Boolean.class, false), System::currentTimeMillis);
     }
 
     private static String configuredSecret(String secret, String[] profiles) {
@@ -88,15 +90,22 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
     }
 
     AuthGlobalFilter(String secret, ReactiveStringRedisTemplate redisTemplate, String internalKey) {
-        this(secret, redisTemplate, internalKey, false, System::currentTimeMillis);
+        this(secret, redisTemplate, internalKey, false, false, System::currentTimeMillis);
     }
 
     AuthGlobalFilter(String secret, ReactiveStringRedisTemplate redisTemplate, String internalKey,
                      boolean reuseIdentity, LongSupplier clock) {
-        var parser = Jwts.parser().verifyWith(Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8)))
+        this(secret, redisTemplate, internalKey, reuseIdentity, false, clock);
+    }
+
+    AuthGlobalFilter(String secret, ReactiveStringRedisTemplate redisTemplate, String internalKey,
+                     boolean reuseIdentity, boolean fastCrypto, LongSupplier clock) {
+        byte[] secretBytes = secret.getBytes(StandardCharsets.UTF_8);
+        var parser = Jwts.parser().verifyWith(Keys.hmacShaKeyFor(secretBytes))
                 .clock(() -> new Date(clock.getAsLong())).build();
         this.clock = clock;
-        this.identities = new VerifiedIdentities(parser, reuseIdentity && redisTemplate != null, clock);
+        this.fastCrypto = fastCrypto;
+        this.identities = new VerifiedIdentities(parser, reuseIdentity && redisTemplate != null, clock, secretBytes, fastCrypto);
         this.redisTemplate = redisTemplate;
         this.signer = GatewayAuthSigner.configured(internalKey);
     }
@@ -119,6 +128,7 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
                         headers.remove(USER_ROLE_HEADER);
                         headers.remove(INTERNAL_AUTH_HEADER);
                         headers.remove(GatewayAuthSigner.HEADER);
+                        TraceIdGlobalFilter.applyDeferredTraceHeaders(headers, exchange);
                     }))
                     .build();
             return chain.filter(cleaned);
@@ -139,6 +149,7 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
             }
             return authorize(exchange, userId, BLACKLIST_PREFIX + jti)
                     .flatMap(decision -> {
+                        PaymentGatewayTiming.authorizationDecided(exchange);
                         if (decision.outcome() == Outcome.UNAVAILABLE) {
                             OrderResultObservation.authorizationUnavailable(exchange);
                             return writeError(exchange, HttpStatus.SERVICE_UNAVAILABLE, 503, "鉴权服务暂不可用，请稍后重试");
@@ -176,7 +187,7 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
 
     private Mono<Void> forward(ServerWebExchange exchange, GatewayFilterChain chain, long userId,
                                String role, String attestation) {
-        PaymentGatewayTiming.authorized(exchange);
+        PaymentGatewayTiming.authorized(exchange, attestation != null);
         ServerWebExchange mutated = exchange.mutate()
                 .request(builder -> builder.headers(headers -> {
                     headers.set(USER_ID_HEADER, String.valueOf(userId));
@@ -186,6 +197,7 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
                     if (attestation != null) {
                         headers.set(GatewayAuthSigner.HEADER, attestation);
                     }
+                    TraceIdGlobalFilter.applyDeferredTraceHeaders(headers, exchange);
                 }))
                 .build();
         return chain.filter(mutated);
@@ -193,6 +205,21 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
 
     private boolean isInternalPath(ServerWebExchange exchange) {
         PathContainer path = exchange.getRequest().getPath().pathWithinApplication();
+        if (fastCrypto) {
+            for (PathContainer.Element element : path.elements()) {
+                if (element instanceof PathContainer.PathSegment segment) {
+                    String matched = segment.valueToMatch();
+                    if (isInternalSegmentFast(matched)) {
+                        return true;
+                    }
+                    String value = segment.value();
+                    if (!value.equals(matched) && isInternalSegmentFast(value)) {
+                        return true;
+                    }
+                }
+            }
+            return hasRawInternalSegment(path.value());
+        }
         for (PathContainer.Element element : path.elements()) {
             if (element instanceof PathContainer.PathSegment segment) {
                 if (isInternalSegment(segment.valueToMatch()) || isInternalSegment(segment.value())) {
@@ -206,6 +233,38 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
             }
         }
         return false;
+    }
+
+    private boolean hasRawInternalSegment(String rawPath) {
+        int len = rawPath.length();
+        int start = 0;
+        while (start < len) {
+            int slash = rawPath.indexOf('/', start);
+            int end = slash < 0 ? len : slash;
+            if (end > start && isInternalSegmentFast(rawPath.substring(start, end))) {
+                return true;
+            }
+            start = end + 1;
+        }
+        return false;
+    }
+
+    private boolean isInternalSegmentFast(String segment) {
+        if (!StringUtils.hasText(segment)) {
+            return false;
+        }
+        if ("internal".equalsIgnoreCase(stripMatrix(segment))) {
+            return true;
+        }
+        if (segment.indexOf('%') < 0) {
+            return false;
+        }
+        try {
+            String decoded = UriUtils.decode(segment, StandardCharsets.UTF_8);
+            return "internal".equalsIgnoreCase(stripMatrix(decoded));
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
     }
 
     private boolean isInternalSegment(String segment) {

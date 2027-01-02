@@ -9,6 +9,7 @@ import com.mall.seckill.service.KafkaDurableMetrics.AdmissionFlow;
 import com.mall.seckill.service.KafkaDurableMetrics.AdmissionStage;
 import com.mall.seckill.service.KafkaDurableMetrics.StageOutcome;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
@@ -197,6 +198,7 @@ public class KafkaDurableFenceFollower {
         final Consumer<String, SeckillOrderMessage> consumer;
         final Map<ActivityLaneKey, ActivityLog> entries = new HashMap<>();
         boolean assigned;
+        volatile long syncedOffset = -1L;
 
         PartitionLane(int partition, Consumer<String, SeckillOrderMessage> consumer) {
             this.partition = partition;
@@ -230,15 +232,39 @@ public class KafkaDurableFenceFollower {
     private volatile int activityPartitions = KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS;
     private volatile int topicPartitions;
     private volatile ReadSharing sharing;
+    private volatile LaneSync laneSync;
     private volatile KafkaDurableMetrics durableMetrics;
 
     private record ReadSharing(boolean enabled, Counter syncs, Counter shared) { }
+
+    private record LaneSync(boolean enabled, Counter skipped) { }
 
     @Autowired
     void configureReadSharing(@Value("${mall.seckill.kafka-durable.share-queued-reads:true}") boolean enabled,
                               MeterRegistry registry) {
         sharing = new ReadSharing(enabled, registry.counter("mall.seckill.kafka_durable.fence_syncs"),
                 registry.counter("mall.seckill.kafka_durable.fence_shared_reads"));
+    }
+
+    @Autowired
+    void configureLaneSync(@Value("${mall.seckill.kafka-durable.skip-caught-up-lane-sync:false}") boolean enabled,
+                           MeterRegistry registry) {
+        laneSync = new LaneSync(enabled, registry.counter("mall.seckill.kafka_durable.fence_lane_syncs_skipped"));
+        Gauge.builder("mall.seckill.kafka_durable.skip_caught_up_lane_sync",
+                        this, follower -> follower.skipCaughtUpLaneSync() ? 1 : 0)
+                .register(registry);
+    }
+
+    private boolean skipCaughtUpLaneSync() {
+        var policy = laneSync;
+        return policy != null && policy.enabled();
+    }
+
+    private void recordSkippedLaneSync() {
+        var policy = laneSync;
+        if (policy != null) {
+            policy.skipped().increment();
+        }
     }
 
     @Autowired
@@ -618,6 +644,13 @@ public class KafkaDurableFenceFollower {
                     continue;
                 }
                 timeLeft(deadline);
+                if (skipCaughtUpLaneSync() && target > 0L) {
+                    PartitionLane existing = partitionLanes.get(partition.partition());
+                    if (existing != null && existing.syncedOffset >= target) {
+                        recordSkippedLaneSync();
+                        continue;
+                    }
+                }
                 PartitionLane lane = laneForPartition(partition.partition());
                 long waiting = System.nanoTime();
                 lane.access.lock();
@@ -915,6 +948,10 @@ public class KafkaDurableFenceFollower {
     private void syncSinglePartitionLane(PartitionLane lane, long requiredNextOffset, long deadline) {
         requireOpen();
         timeLeft(deadline);
+        if (skipCaughtUpLaneSync() && requiredNextOffset > 0L && lane.assigned && lane.syncedOffset >= requiredNextOffset) {
+            recordSkippedLaneSync();
+            return;
+        }
         TopicPartition tp = new TopicPartition(topic, lane.partition);
         if (!lane.assigned) {
             lane.consumer.assign(List.of(tp));
@@ -928,16 +965,29 @@ public class KafkaDurableFenceFollower {
                 throw new IllegalStateException("Incomplete Kafka durable lane end offsets for " + tp);
             }
             target = ends.get(tp);
+            if (skipCaughtUpLaneSync() && target > 0L && lane.syncedOffset >= target) {
+                recordSkippedLaneSync();
+                return;
+            }
         }
-        consumeThrough(lane.consumer, lane.entries, tp, target, deadline);
+        long position = consumeThrough(lane.consumer, lane.entries, tp, target, deadline);
+        if (position > lane.syncedOffset) {
+            lane.syncedOffset = position;
+        }
     }
 
-    private void consumeThrough(Consumer<String, SeckillOrderMessage> reader, Map<ActivityLaneKey, ActivityLog> logs,
+    private long consumeThrough(Consumer<String, SeckillOrderMessage> reader, Map<ActivityLaneKey, ActivityLog> logs,
                                 TopicPartition partition, long target, long deadline) {
-        while (target > 0 && reader.position(partition, remaining(deadline)) < target) {
+        long position = -1L;
+        while (target > 0) {
+            position = reader.position(partition, remaining(deadline));
+            if (position >= target) {
+                break;
+            }
             pollRecords(reader, logs, deadline);
         }
         timeLeft(deadline);
+        return position;
     }
 
     private void pollRecords(Consumer<String, SeckillOrderMessage> reader,

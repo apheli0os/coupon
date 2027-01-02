@@ -6,10 +6,12 @@ import com.mall.common.R;
 import com.mall.common.ResultCode;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
+import com.mall.common.idempotent.NoDuplicateSubmit;
 import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.ConfirmedPaymentRequest;
 import com.mall.order.domain.dto.LocalPayment.MerchantStatus;
 import com.mall.order.domain.dto.LocalPayment.Receipt;
+import com.mall.order.domain.dto.OrderApplyCouponDTO;
 import com.mall.order.service.OrderListService;
 import com.mall.order.service.OrderService;
 import org.junit.jupiter.api.AfterEach;
@@ -20,6 +22,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.math.BigDecimal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -134,5 +138,30 @@ class OrderControllerConfirmedPaymentTest {
         ConfirmedPayment coupon = ConfirmedPayment.parse("5799.00", "501");
         assertEquals(new BigDecimal("5799.00"), coupon.payAmount());
         assertEquals(501L, coupon.couponId());
+    }
+
+    @Test
+    void applyCouponDeclaresDedicatedScopedLocalInFlightSubmitOption() throws Exception {
+        NoDuplicateSubmit apply = OrderController.class
+                .getDeclaredMethod("applyCoupon", String.class, OrderApplyCouponDTO.class)
+                .getAnnotation(NoDuplicateSubmit.class);
+        assertNotNull(apply);
+        assertTrue(apply.unlockOnFinish());
+        assertTrue(apply.allowLocalInFlight());
+        assertEquals("mall.order.coupon.local-inflight-submit", apply.localProperty());
+
+        NoDuplicateSubmit payReceipt = OrderController.class
+                .getDeclaredMethod("payWithReceipt", String.class, ConfirmedPaymentRequest.class)
+                .getAnnotation(NoDuplicateSubmit.class);
+        assertNotNull(payReceipt);
+        assertTrue(payReceipt.unlockOnFinish());
+        assertTrue(payReceipt.allowLocalInFlight());
+        assertEquals("", payReceipt.localProperty());
+
+        NoDuplicateSubmit cancel = OrderController.class
+                .getDeclaredMethod("cancel", String.class)
+                .getAnnotation(NoDuplicateSubmit.class);
+        assertNotNull(cancel);
+        assertFalse(cancel.allowLocalInFlight());
     }
 }

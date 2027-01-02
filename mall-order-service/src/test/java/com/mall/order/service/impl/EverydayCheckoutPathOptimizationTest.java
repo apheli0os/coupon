@@ -1113,4 +1113,61 @@ class EverydayCheckoutPathOptimizationTest {
     private int count(String expr) {
         return db.queryForObject("SELECT COUNT(*) FROM " + expr, Integer.class);
     }
+
+    @Test
+    void directCouponBindUpdatesInOneStatementAndFallsBackSafelyOnConcurrentChargeOrReplay() {
+        var env = new MockEnvironment()
+                .withProperty("mall.order.payment.combined-read", "true")
+                .withProperty("mall.order.coupon.direct-bind", "true");
+        var couponClient = mock(CouponFeignClient.class);
+        var localPayments = mock(LocalPayments.class);
+        when(couponClient.lockCoupon(any())).thenReturn(R.ok(validLock(701L)));
+        var service = orderService(localPayments, couponClient, env);
+        assertEquals(1.0, meters.get("mall.order.coupon.bind.direct.enabled").gauge().value());
+
+        insertOpenOrder("direct-1", 41L, null, TOTAL);
+        dialect.reset();
+        var bound = service.applyCoupon("direct-1", 41L, 701L);
+        assertEquals(701L, bound.getCouponId());
+        assertEquals(PAY, bound.getPayAmount());
+        assertEquals(2, dialect.count());
+        assertEquals(1.0, meters.get("mall.order.coupon.bind.direct").counter().count());
+
+        var replayed = service.applyCoupon("direct-1", 41L, 701L);
+        assertEquals(701L, replayed.getCouponId());
+
+        insertOpenOrder("direct-charged", 42L, null, TOTAL);
+        when(couponClient.lockCoupon(any())).thenAnswer(inv -> {
+            db.update("INSERT INTO local_channel_charge(user_id, order_id, captured_amount) VALUES(42, 'direct-charged', 80.00)");
+            return R.ok(validLock(702L));
+        });
+        when(localPayments.hasCharge(42L, "direct-charged")).thenReturn(true);
+        assertEquals(ResultCode.ORDER_STATUS_INVALID.getCode(),
+                assertThrows(BizException.class, () -> service.applyCoupon("direct-charged", 42L, 702L)).getCode());
+        verify(couponClient).unlockCoupon(any());
+        assertEquals(1.0, meters.get("mall.order.coupon.bind.direct").counter().count());
+    }
+
+    @Test
+    void cachedActiveFlagCheckVerifiesFirstCaptureAndSkipsRedundantSelectsAfterward() {
+        var env = new MockEnvironment()
+                .withProperty("mall.order.payment.combined-capture", "true")
+                .withProperty("mall.order.payment.cache-active-flag-check", "true");
+        var tx = paymentTx(env);
+        assertEquals(1.0, meters.get("mall.order.payment.cache_active_flag_check").gauge().value());
+        var confirmed = new ConfirmedPayment(PAY, 501L);
+        insertOpenOrder("flag-1", 91L, 501L, PAY);
+        insertOpenOrder("flag-2", 92L, 501L, PAY);
+
+        dialect.reset();
+        assertEquals(PostingAction.PUBLISH, tx.captureForDelivery(91L, "flag-1", confirmed));
+        int firstStatements = dialect.count();
+        assertEquals(0.0, meters.get("mall.order.payment.active_flag_check_skipped").counter().count());
+
+        dialect.reset();
+        assertEquals(PostingAction.PUBLISH, tx.captureForDelivery(92L, "flag-2", confirmed));
+        int secondStatements = dialect.count();
+        assertEquals(firstStatements - 1, secondStatements);
+        assertEquals(1.0, meters.get("mall.order.payment.active_flag_check_skipped").counter().count());
+    }
 }

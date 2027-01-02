@@ -148,9 +148,15 @@ class KafkaDurableOrderTransactionTest {
     @ParameterizedTest
     @ValueSource(ints = {1, 4, 16})
     void commitsOncePerContiguousActivity(int length) {
+        var signals = new OrderResultReads(Runnable::run, registry);
+        service.attachResultReads(signals);
         listener.accept(records(length));
         verifyRows(16);
         assertEquals(16 / length, transactions.commits);
+        var message = records(length).get(0).value();
+        var returned = signals.read(message.getActivityId(), message.getUserId(), message.getOrderId(), () -> true);
+        assertTrue(returned.toCompletableFuture().isDone());
+        assertEquals(1.0, registry.get("mall.order.creation.read").tag("outcome", "direct").counter().count());
     }
 
     @Test
@@ -342,16 +348,20 @@ class KafkaDurableOrderTransactionTest {
 
     @Test
     void failedWriteRollsBackAllocationsAndOrdersTogether() {
+        OrderResultReads reads = mock(OrderResultReads.class);
+        service.attachResultReads(reads);
         database.jdbc().execute("ALTER TABLE seckill_order ADD CONSTRAINT reject_third CHECK(user_id <> 3)");
         var rows = records(4);
         var error = assertThrows(BatchListenerFailedException.class, () -> listener.accept(rows));
         assertEquals(0, error.getIndex());
         verifyRows(0);
         assertEquals(0, transactions.commits);
+        verify(reads, never()).committed(anyLong(), anyLong(), anyString());
         verify(reservations, never()).complete(anyLong(), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
         database.jdbc().execute("ALTER TABLE seckill_order DROP CONSTRAINT reject_third");
         listener.accept(rows);
         verifyRows(16);
+        verify(reads).committed(42L, 1L, "o-1");
     }
 
     @Test
@@ -410,6 +420,40 @@ class KafkaDurableOrderTransactionTest {
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_kafka_durable_quarantine", Integer.class));
         assertEquals(8 - brokerOffset, registry.get("mall.order.kafka_durable.consume")
                 .tag("outcome", "idempotent_replay").counter().count());
+    }
+
+    @Test
+    void leanAllocationCheckRollsBackPartialConflictBatchAndPreservesPaidAndReleasedOrders() {
+        service.configureCombinedCheck(new MockEnvironment()
+                .withProperty("mall.order.kafka-durable.lean-allocation-check", "true"));
+        var rows = records(8, 8);
+        listener.accept(rows.subList(0, 4));
+        verifyRows(4);
+        assertEquals(1.0, registry.get("mall.order.kafka_durable.lean_allocation_checks").counter().count());
+
+        var jdbc = database.jdbc();
+        assertEquals(1, jdbc.update("""
+                UPDATE seckill_order SET status=1, discount_amount=0.50, pay_amount=2.00, event_flags=0
+                WHERE user_id=1
+                """));
+        assertEquals(1, jdbc.update("""
+                UPDATE seckill_order SET status=2, stock_restored=1, event_flags=0 WHERE user_id=2
+                """));
+        assertEquals(1, jdbc.update("UPDATE seckill_kafka_durable_record SET state='RELEASED' WHERE user_id=2"));
+        var savedPaid = jdbc.queryForList("SELECT * FROM seckill_order WHERE user_id=1");
+        var savedCancelled = jdbc.queryForList("SELECT * FROM seckill_order WHERE user_id=2");
+
+        listener.accept(rows.subList(0, 8));
+        assertEquals(savedPaid, jdbc.queryForList("SELECT * FROM seckill_order WHERE user_id=1"));
+        assertEquals(savedCancelled, jdbc.queryForList("SELECT * FROM seckill_order WHERE user_id=2"));
+        assertEquals(8, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_order", Integer.class));
+        assertEquals(8, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_kafka_durable_record", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_kafka_durable_quarantine", Integer.class));
+        assertEquals(4.0, registry.get("mall.order.kafka_durable.direct_single_inserts").counter().count());
+        assertEquals(3.0, registry.get("mall.order.kafka_durable.consume")
+                .tag("outcome", "idempotent_replay").counter().count());
+        assertEquals(1.0, registry.get("mall.order.kafka_durable.consume")
+                .tag("outcome", "ignored_released").counter().count());
     }
 
     private void verifyRows(int expected) {

@@ -77,8 +77,9 @@ public final class PaymentCapturedConsumer {
                                    @Nullable MerchantPostingObserver observer, PaymentCapturePublisher isolation) {
         this.isolation = isolation;
         quarantined = registry.counter("mall.order.payment.merchant.quarantined");
-        if (batchSize < 1 || batchSize > 16) {
-            throw new IllegalArgumentException("Merchant batch size must be between 1 and 16");
+        int maxBatchSize = LocalPaymentTransactions.configuredMerchantBatchLimit(environment);
+        if (batchSize < 1 || batchSize > maxBatchSize || batchSize > 16 && batchSize != 32) {
+            throw new IllegalArgumentException("Merchant batch size must be 1..16 or explicitly enabled for 32");
         }
         this.transactions = transactions;
         this.observer = observer;

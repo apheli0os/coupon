@@ -171,4 +171,23 @@ class SeckillOrderConsumerTest {
         verify(orders).createDurableSeckillOrders(messages);
     }
 
+    @Test
+    void configuresOptionalIsolatedFetchLongPollPropertiesWithValidation() {
+        var consumer = new SeckillOrderConsumer(mock(OrderService.class), mock(AdmissionFeignClient.class),
+                new MockEnvironment());
+        org.junit.jupiter.api.Assertions.assertArrayEquals(
+                new String[]{"max.poll.records=32"}, consumer.isolatedFetchProperties());
+        consumer.configureIsolatedFetch(2000);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(
+                new String[]{"max.poll.records=32", "fetch.min.bytes=1", "fetch.max.wait.ms=2000"},
+                consumer.isolatedFetchProperties());
+        consumer.configureIsolatedFetch(0);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(
+                new String[]{"max.poll.records=32"}, consumer.isolatedFetchProperties());
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> consumer.configureIsolatedFetch(-1));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> consumer.configureIsolatedFetch(2501));
+    }
+
 }

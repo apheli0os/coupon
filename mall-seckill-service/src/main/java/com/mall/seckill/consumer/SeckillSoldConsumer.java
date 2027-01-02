@@ -12,6 +12,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -35,23 +36,70 @@ import java.util.TreeMap;
 @RequiredArgsConstructor
 public class SeckillSoldConsumer {
 
+    private static final int DEFAULT_BATCH_FETCH_MIN_BYTES = 8192;
+    private static final int MAX_BATCH_FETCH_WAIT_MS = 500;
+
     private final SeckillActivityMapper activities;
     private final AdmissionMapper admissions;
     private final AdmissionInventory inventory;
     private final TransactionOperations transactions;
     private OrderCreationSignals signals;
-    private boolean fastInsert;
+    private volatile boolean fastInsert;
+    private volatile int fetchWaitMs;
+    private volatile int fetchMinBytes;
     private Counter fastBatches;
     private Counter fastRows;
     private Counter rereads;
+    private Counter entryBatches;
+    private Counter entryMessages;
 
     @Autowired(required = false)
     void configureSales(@Value("${mall.seckill.sales.fast-insert:false}") boolean enabled, MeterRegistry registry) {
         fastInsert = enabled;
+        if (registry == null) {
+            return;
+        }
         fastBatches = registry.counter("mall.seckill.sales.fast.batches");
         fastRows = registry.counter("mall.seckill.sales.fast.rows");
         rereads = registry.counter("mall.seckill.sales.fast.rereads");
+        entryBatches = registry.counter("mall.seckill.sales.entry.batches");
+        entryMessages = registry.counter("mall.seckill.sales.entry.messages");
         registry.gauge("mall.seckill.sales.fast.enabled", this, consumer -> consumer.fastInsert ? 1 : 0);
+    }
+
+    @Autowired(required = false)
+    void configureSalesFetch(
+            @Value("${mall.seckill.sales.fetch-wait-ms:0}") int waitMs,
+            @Value("${mall.seckill.sales.fetch-min-bytes:0}") int minBytes,
+            ObjectProvider<MeterRegistry> registries) {
+        if (waitMs < 0 || waitMs > MAX_BATCH_FETCH_WAIT_MS) {
+            throw new IllegalArgumentException("Sales fetch wait must be 0..500 ms");
+        }
+        if (minBytes < 0) {
+            throw new IllegalArgumentException("Sales fetch min bytes must be non-negative");
+        }
+        fetchWaitMs = waitMs;
+        fetchMinBytes = minBytes;
+        MeterRegistry registry = registries == null ? null : registries.getIfAvailable();
+        if (registry != null) {
+            registry.gauge("mall.seckill.sales.fetch_wait_ms", this, consumer -> consumer.fetchWaitMs);
+        }
+    }
+
+    public String[] salesFetchProperties() {
+        int waitMs = fetchWaitMs;
+        int minBytes = fetchMinBytes;
+        if (waitMs <= 0 && minBytes <= 0) {
+            return new String[0];
+        }
+        var options = new ArrayList<String>(2);
+        if (waitMs > 0) {
+            options.add("fetch.max.wait.ms=" + waitMs);
+            options.add("fetch.min.bytes=" + (minBytes > 0 ? minBytes : DEFAULT_BATCH_FETCH_MIN_BYTES));
+        } else {
+            options.add("fetch.min.bytes=" + minBytes);
+        }
+        return options.toArray(String[]::new);
     }
 
     @Autowired(required = false)
@@ -66,9 +114,13 @@ public class SeckillSoldConsumer {
     }
 
     @KafkaListener(topics = "#{@purchaseGroups.creationTopics()}",
-            groupId = "#{@purchaseGroups.sales()}", containerFactory = "soldBatchListenerFactory")
+            groupId = "#{@purchaseGroups.sales()}",
+            concurrency = "${mall.seckill.sales.concurrency:${spring.kafka.listener.concurrency:4}}",
+            containerFactory = "soldBatchListenerFactory",
+            properties = "#{__listener.salesFetchProperties()}")
     public void onSoldBatch(List<SeckillOrderMessage> messages) {
-        apply(messages, false);
+        int validMessages = apply(messages, false);
+        recordEntry(validMessages);
         if (signals != null) {
             try {
                 signals.afterCreation(messages);
@@ -78,19 +130,35 @@ public class SeckillSoldConsumer {
         }
     }
 
+    private void recordEntry(int validMessages) {
+        if (validMessages <= 0 || entryBatches == null || entryMessages == null) {
+            return;
+        }
+        try {
+            entryBatches.increment();
+            entryMessages.increment(validMessages);
+        } catch (RuntimeException ignored) {
+            log.debug("Sales entry metric recording skipped", ignored);
+        }
+    }
+
     @KafkaListener(topics = {CommonConstant.MQ_TOPIC_SECKILL_CANCEL, CommonConstant.MQ_TOPIC_DURABLE_CANCEL},
-            groupId = "seckill-cancel-counter-group", containerFactory = "soldBatchListenerFactory")
+            groupId = "seckill-cancel-counter-group",
+            concurrency = "${mall.seckill.kafka.cancel-concurrency:${spring.kafka.listener.concurrency:4}}",
+            containerFactory = "soldBatchListenerFactory")
     public void onCancelBatch(List<SeckillOrderMessage> messages) {
         apply(messages, true);
     }
 
-    private void apply(List<SeckillOrderMessage> messages, boolean cancelled) {
+    private int apply(List<SeckillOrderMessage> messages, boolean cancelled) {
         if (messages == null) {
-            return;
+            return 0;
         }
+        int validMessages = 0;
         Map<Long, ActivityBatch> groups = new TreeMap<>();
         for (SeckillOrderMessage message : messages) {
             if (message != null && scope(message) != null && message.getOrderId() != null) {
+                validMessages++;
                 int quantity = message.getQuantity() == null ? 1 : message.getQuantity();
                 var batch = groups.computeIfAbsent(scope(message), key -> new ActivityBatch());
                 batch.updates().putIfAbsent(message.getOrderId(), cancelled ? 0 : quantity);
@@ -119,6 +187,7 @@ public class SeckillSoldConsumer {
         if (firstFailure != null) {
             throw firstFailure;
         }
+        return validMessages;
     }
 
     private void applyGroup(long id, ActivityBatch batch, boolean cancelled, boolean tryFresh) {

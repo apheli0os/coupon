@@ -1457,3 +1457,34 @@ class PathTests(unittest.TestCase):
         for payload in ('', 'c_concurrency 1', 'c_concurrency 0\nc_qps 0', 'c_concurrency 1\nc_qps 100'):
             with self.assertRaises(RuntimeError):
                 paths.local_rule(payload, 'c', 'qps')
+
+    def test_cost_case_buyer_outcomes_are_scoped_to_cost_experiment(self):
+        plain_row = dict(
+            activity='20', template='30', first=510000000, cost_case='plain', planned=6, launched=5,
+            verified_payments=3, final_counts=dict(orders=4, wallet=0), expiry_confirmed=True,
+            settlement_states=dict(ledger=dict(locked=0)),
+            unpaid_recovery=dict(complete=True, returned=1, unlocked=0, still_locked=0),
+        )
+        with self.assertRaisesRegex(RuntimeError, 'component-wallet-cost'):
+            paths.buyer_outcomes(lambda _: '4 4 0 0 0', plain_row)
+        self.assertEqual(
+            dict(paid=3, both_unpaid=0, order_only=1, coupon_only=0, neither=1, not_launched=1),
+            paths.buyer_outcomes(lambda _: '4 4 0 0 0', plain_row, experiment='component-wallet-cost'),
+        )
+        with self.assertRaises(RuntimeError):
+            paths.buyer_outcomes(lambda _: '4 4 1 1 0', plain_row, experiment='component-wallet-cost')
+
+        held_row = dict(
+            activity='20', template='30', first=510000000, cost_case='held', planned=6, launched=5,
+            verified_payments=3, final_counts=dict(orders=4, wallet=6), expiry_confirmed=True,
+            settlement_states=dict(ledger=dict(locked=1)),
+            unpaid_recovery=dict(complete=True, returned=1, unlocked=1, still_locked=0),
+        )
+        with self.assertRaisesRegex(RuntimeError, 'component-wallet-cost'):
+            paths.buyer_outcomes(lambda _: '6 4 6 4 0', held_row)
+        self.assertEqual(
+            dict(paid=3, both_unpaid=1, order_only=0, coupon_only=1, neither=0, not_launched=1),
+            paths.buyer_outcomes(lambda _: '6 4 6 4 0', held_row, experiment='component-wallet-cost'),
+        )
+        with self.assertRaises(RuntimeError):
+            paths.buyer_outcomes(lambda _: '5 4 5 4 0', held_row, experiment='component-wallet-cost')

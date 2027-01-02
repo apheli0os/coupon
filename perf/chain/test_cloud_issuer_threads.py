@@ -184,6 +184,7 @@ class ThreadComparisonTest(unittest.TestCase):
         self.assertEqual([.2, .4], [s['cores']['coupon'] for s in data])
 
     def test_topic_evidence_requires_all_partitions_and_matching_replicas(self):
+        self.assertEqual('set -- coupon-issue-v2\n' + driver.TOPIC_LOG_STATS, driver.ISSUER_LOG_STATS)
         sample = '\n'.join(f'{i} 1024 2 3' for i in range(8))
         self.assertEqual([1024] * 8, driver.log_sizes(sample, 'lz4'))
         self.assertEqual(2048, driver.log_sizes(sample + '\n0 1024 2 3', 'lz4')[0])
@@ -195,9 +196,40 @@ class ThreadComparisonTest(unittest.TestCase):
         with patch.object(driver.lab, 'check_host'), patch.object(driver.lab, 'execute') as run:
             run.return_value = sample
             self.assertEqual(driver.observe_segments('issuer', 'lz4')['total_bytes'], 24576)
+            self.assertEqual([call.args[0][-1] for call in run.call_args_list], ['coupon-issue-v2'] * 3)
             run.side_effect = [sample, sample, sample.replace('1024', '1025')]
             with self.assertRaises(RuntimeError):
                 driver.observe_segments('issuer', 'lz4')
+
+    def test_order_segment_evidence_matches_populated_offsets_empty_partitions_and_replicas(self):
+        offsets = [0, 12, 0, 18, 0, 0, 9, 0]
+        raw = '1 1024 2 3\n3 512 2 3\n3 256 2 3\n6 640 2 3'
+        expected = dict(codec='lz4', partitions=8, replicas=3,
+                        partition_bytes=[0, 1024, 0, 768, 0, 0, 640, 0],
+                        bytes_per_replica=2432, total_bytes=7296)
+        with patch.object(driver.lab, 'check_host'), patch.object(driver.lab, 'execute') as run:
+            run.return_value = raw
+            self.assertEqual(driver.observe_order_segments('checkout-0123456789ab', 'lz4', offsets), expected)
+            self.assertEqual([call.args[0][-2:] for call in run.call_args_list],
+                             [['sh', 'seckill-kafka-durable-v1']] * 3)
+            self.assertNotIn('seckill-kafka-durable-v1', driver.TOPIC_LOG_STATS)
+            run.return_value = raw.replace('2 3', '2 0')
+            self.assertEqual(driver.observe_order_segments('checkout-0123456789ab', 'none', offsets)['codec'], 'none')
+            for bad_raw in (raw.replace('6 640 2 3', ''), raw + '\n0 128 2 3', raw.replace('2 3', '2 0', 1), ''):
+                run.return_value = bad_raw
+                with self.assertRaises(RuntimeError):
+                    driver.observe_order_segments('checkout-0123456789ab', 'lz4', offsets)
+            run.side_effect = [raw, raw, raw.replace('640', '641')]
+            with self.assertRaises(RuntimeError):
+                driver.observe_order_segments('checkout-0123456789ab', 'lz4', offsets)
+            run.side_effect = None
+            run.return_value = raw
+            for bad_offsets in ([0] * 8, [1] * 7, [1] * 9, [-1, 1, 0, 0, 0, 0, 0, 0],
+                                [True, 0, 0, 0, 0, 0, 0, 0], tuple(offsets), [0, 1.0, 0, 0, 0, 0, 0, 0]):
+                with self.assertRaises(RuntimeError):
+                    driver.observe_order_segments('checkout-0123456789ab', 'lz4', bad_offsets)
+            with self.assertRaises(RuntimeError):
+                driver._observe_topic_segments('checkout-0123456789ab', 'other-topic', 'lz4', [n > 0 for n in offsets])
 
     def test_bucket_control_changes_coupon_quotas_independently_of_order_routing(self):
         env = dict(ISSUER_CONTROL='buckets', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)

@@ -807,4 +807,352 @@ class LocalCaptureBatcherTest {
         verify(tx).captureConfirmed(4, "o4", full.payAmount(), null);
         verify(tx).captureForDelivery(5, "o5", full);
     }
+
+    private static MockEnvironment assistProfile(int limit) {
+        var env = new MockEnvironment().withProperty("mall.order.payment.capture-batches", "true")
+                .withProperty("mall.order.payment.guarded-batches", "true")
+                .withProperty("mall.order.payment.guarded-capture-percent", "100")
+                .withProperty("mall.order.payment.capture-workers", "2")
+                .withProperty("mall.order.payment.capture-assist", "true");
+        if (limit == 32) {
+            env.setProperty("mall.order.payment.async-posting", "true");
+            env.setProperty("mall.order.payment.guarded-batch-limit", "32");
+        }
+        return env;
+    }
+
+    private Future<PostingAction> blockDeferredLeader(int index, ConfirmedPayment price, CountDownLatch entered,
+                                                      CountDownLatch unblock) throws InterruptedException {
+        when(tx.tryConfirmedCapture(index, "o" + index, price)).thenAnswer(invocation -> {
+            entered.countDown();
+            assertTrue(unblock.await(7, SECONDS));
+            return true;
+        });
+        var leader = pool.submit(() -> batcher.captureForDelivery(index, "o" + index, price));
+        assertTrue(entered.await(3, SECONDS));
+        return leader;
+    }
+
+    @Test
+    void assistRejectsMismatchedProfilesAndReportsUpperBoundWorkers() {
+        assertEquals(0, metrics.get("mall.order.payment.capture.assist.enabled").gauge().value());
+        assertEquals(0, count("assist.starts"));
+        for (int limit : List.of(16, 32)) {
+            var registry = new SimpleMeterRegistry();
+            try {
+                batcher = new LocalCaptureBatcher(tx, assistProfile(limit), registry);
+                assertEquals(1, registry.get("mall.order.payment.capture.assist.enabled").gauge().value());
+                assertEquals(2, registry.get("mall.order.payment.capture.workers").gauge().value());
+                assertEquals(limit, registry.get("mall.order.payment.capture.guarded.batch.limit").gauge().value());
+                assertEquals(0, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            } finally {
+                registry.close();
+            }
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> new LocalCaptureBatcher(tx, assistProfile(16).withProperty("mall.order.payment.capture-workers", "1"), metrics));
+        assertThrows(IllegalArgumentException.class,
+                () -> new LocalCaptureBatcher(tx, assistProfile(16).withProperty("mall.order.payment.guarded-batches", "false"), metrics));
+        assertThrows(IllegalArgumentException.class,
+                () -> new LocalCaptureBatcher(tx, assistProfile(16).withProperty("mall.order.payment.guarded-capture-percent", "99"), metrics));
+        assertThrows(IllegalArgumentException.class,
+                () -> new LocalCaptureBatcher(tx, assistProfile(16).withProperty("mall.order.payment.capture-batches", "false"), metrics));
+        var sharded = assistProfile(16);
+        sharded.setActiveProfiles("sharding");
+        assertThrows(IllegalArgumentException.class, () -> new LocalCaptureBatcher(tx, sharded, metrics));
+        for (String malformed : List.of("", "1", "yes", "on")) {
+            assertThrows(IllegalArgumentException.class, () -> new LocalCaptureBatcher(
+                    tx, assistProfile(16).withProperty("mall.order.payment.capture-assist", malformed), metrics));
+        }
+    }
+
+    @Test
+    void assistStaysSingleLeaderForSparseOrNonDeferredPrefixTraffic() throws Exception {
+        var registry = new SimpleMeterRegistry();
+        var secondEntered = new CountDownLatch(1);
+        var secondRelease = new CountDownLatch(1);
+        try {
+            batcher = new LocalCaptureBatcher(tx, assistProfile(16), registry, 5000);
+            var price = new ConfirmedPayment(new BigDecimal("19.99"), null);
+            var first = blockDeferredLeader(1, price, start, release);
+            var followers = new ArrayList<Future<PostingAction>>();
+            for (int i = 2; i <= 16; i++) {
+                int buyer = i;
+                followers.add(pool.submit(() -> batcher.captureForDelivery(buyer, "o" + buyer, price)));
+            }
+            await().atMost(2, SECONDS).until(() -> batcher.queued() == 15);
+            var confirmed = enqueueConfirmed(17, price, 16);
+            assertEquals(0, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            verify(tx, never()).tryConfirmedCaptureBatch(anyList());
+            var sizes = new java.util.concurrent.ConcurrentLinkedQueue<Integer>();
+            when(tx.tryConfirmedCaptureBatch(anyList())).thenAnswer(invocation -> {
+                sizes.add(invocation.getArgument(0, List.class).size());
+                return true;
+            });
+            release.countDown();
+            assertEquals(PostingAction.PUBLISH, first.get(2, SECONDS));
+            for (var follower : followers) {
+                assertEquals(PostingAction.PUBLISH, follower.get(2, SECONDS));
+            }
+            confirmed.get(2, SECONDS);
+            assertEquals(List.of(15), List.copyOf(sizes));
+            assertEquals(0, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+
+            var second = blockDeferredLeader(20, price, secondEntered, secondRelease);
+            var legacyHead = enqueue(21, 1);
+            var blockedDeferred = new ArrayList<Future<PostingAction>>();
+            for (int i = 22; i <= 37; i++) {
+                int buyer = i;
+                blockedDeferred.add(pool.submit(() -> batcher.captureForDelivery(buyer, "o" + buyer, price)));
+            }
+            await().atMost(2, SECONDS).until(() -> batcher.queued() == 17);
+            assertEquals(0, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            secondRelease.countDown();
+            assertEquals(PostingAction.PUBLISH, second.get(2, SECONDS));
+            legacyHead.get(2, SECONDS);
+            for (var deferred : blockedDeferred) {
+                assertEquals(PostingAction.PUBLISH, deferred.get(2, SECONDS));
+            }
+            assertEquals(List.of(15, 16), List.copyOf(sizes));
+            assertEquals(0, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            assertEquals(0, batcher.queued());
+            assertEquals(0, batcher.activeLanes());
+        } finally {
+            release.countDown();
+            secondRelease.countDown();
+            registry.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {16, 32})
+    void assistPromotesHeadOnFullDeferredPrefixRetiresBelowThresholdAndCanPromoteAgain(int limit) throws Exception {
+        var registry = new SimpleMeterRegistry();
+        var assistEntered = new CountDownLatch(1);
+        var assistRelease = new CountDownLatch(1);
+        var secondBurstStart = new CountDownLatch(1);
+        var secondBurstRelease = new CountDownLatch(1);
+        var secondAssistEntered = new CountDownLatch(1);
+        try {
+            batcher = new LocalCaptureBatcher(tx, assistProfile(limit), registry, 5000);
+            var price = new ConfirmedPayment(new BigDecimal("19.99"), null);
+            var first = blockDeferredLeader(1, price, start, release);
+            var batchFollowers = new ArrayList<Future<PostingAction>>();
+            batchFollowers.add(pool.submit(() -> batcher.captureForDelivery(2, "o2", price)));
+            await().pollInterval(2, TimeUnit.MILLISECONDS).atMost(2, SECONDS).until(() -> batcher.queued() == 1);
+            for (int i = 3; i <= limit; i++) {
+                int buyer = i;
+                batchFollowers.add(pool.submit(() -> batcher.captureForDelivery(buyer, "o" + buyer, price)));
+            }
+            await().atMost(2, SECONDS).until(() -> batcher.queued() == limit - 1);
+            assertEquals(0, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            var observedBatches = new java.util.concurrent.ConcurrentLinkedQueue<List<String>>();
+            when(tx.tryConfirmedCaptureBatch(anyList())).thenAnswer(invocation -> {
+                List<ConfirmedCapture> received = invocation.getArgument(0);
+                var ids = received.stream().map(item -> item.delivery().orderId()).toList();
+                observedBatches.add(ids);
+                if (ids.size() == limit && "o2".equals(ids.get(0))) {
+                    assistEntered.countDown();
+                    assertTrue(assistRelease.await(5, SECONDS));
+                } else if (ids.size() == limit && "o202".equals(ids.get(0))) {
+                    secondAssistEntered.countDown();
+                }
+                return true;
+            });
+
+            int tailBuyer = limit + 1;
+            batchFollowers.add(pool.submit(() -> batcher.captureForDelivery(tailBuyer, "o" + tailBuyer, price)));
+            assertTrue(assistEntered.await(3, SECONDS));
+            assertEquals(1, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            assertEquals(0, batcher.queued());
+
+            var sparseA = pool.submit(() -> batcher.captureForDelivery(limit + 2, "o" + (limit + 2), price));
+            var sparseB = pool.submit(() -> batcher.captureForDelivery(limit + 3, "o" + (limit + 3), price));
+            await().atMost(2, SECONDS).until(() -> batcher.queued() == 2);
+            release.countDown();
+            assertEquals(PostingAction.PUBLISH, first.get(2, SECONDS));
+            assertFalse(sparseA.isDone());
+            assertFalse(sparseB.isDone());
+            assertEquals(2, batcher.queued());
+            assertEquals(1, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+
+            assistRelease.countDown();
+            for (var follower : batchFollowers) {
+                assertEquals(PostingAction.PUBLISH, follower.get(3, SECONDS));
+            }
+            assertEquals(PostingAction.PUBLISH, sparseA.get(3, SECONDS));
+            assertEquals(PostingAction.PUBLISH, sparseB.get(3, SECONDS));
+            var batches = List.copyOf(observedBatches);
+            assertEquals(2, batches.size());
+            assertEquals(limit, batches.get(0).size());
+            assertEquals("o2", batches.get(0).get(0));
+            assertEquals("o" + tailBuyer, batches.get(0).get(limit - 1));
+            assertEquals(2, batches.get(1).size());
+            assertEquals(0, batcher.queued());
+            assertEquals(0, batcher.activeLanes());
+
+            var fresh = blockDeferredLeader(201, price, secondBurstStart, secondBurstRelease);
+            var secondBurst = new ArrayList<Future<PostingAction>>();
+            secondBurst.add(pool.submit(() -> batcher.captureForDelivery(202, "o202", price)));
+            await().pollInterval(2, TimeUnit.MILLISECONDS).atMost(2, SECONDS).until(() -> batcher.queued() == 1);
+            for (int i = 203; i <= 201 + limit; i++) {
+                int buyer = i;
+                secondBurst.add(pool.submit(() -> batcher.captureForDelivery(buyer, "o" + buyer, price)));
+            }
+            assertTrue(secondAssistEntered.await(3, SECONDS));
+            assertEquals(2, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            secondBurstRelease.countDown();
+            assertEquals(PostingAction.PUBLISH, fresh.get(2, SECONDS));
+            for (var item : secondBurst) {
+                assertEquals(PostingAction.PUBLISH, item.get(3, SECONDS));
+            }
+            assertEquals(0, batcher.queued());
+            assertEquals(0, batcher.activeLanes());
+        } finally {
+            release.countDown();
+            assistRelease.countDown();
+            secondBurstRelease.countDown();
+            registry.close();
+        }
+    }
+
+    @Test
+    void assistKeepsTwoLeadersAcrossFullHandoffWithoutRecountingStart() throws Exception {
+        var registry = new SimpleMeterRegistry();
+        var batch1Entered = new CountDownLatch(1);
+        var batch1Release = new CountDownLatch(1);
+        var batch2Entered = new CountDownLatch(1);
+        var batch2Release = new CountDownLatch(1);
+        try {
+            batcher = new LocalCaptureBatcher(tx, assistProfile(16), registry, 5000);
+            var price = new ConfirmedPayment(new BigDecimal("19.99"), null);
+            var first = blockDeferredLeader(1, price, start, release);
+            when(tx.tryConfirmedCaptureBatch(anyList())).thenAnswer(invocation -> {
+                List<ConfirmedCapture> received = invocation.getArgument(0);
+                assertEquals(16, received.size());
+                if ("o2".equals(received.get(0).delivery().orderId())) {
+                    batch1Entered.countDown();
+                    assertTrue(batch1Release.await(5, SECONDS));
+                } else {
+                    batch2Entered.countDown();
+                    assertTrue(batch2Release.await(5, SECONDS));
+                }
+                return true;
+            });
+            var group1 = new ArrayList<Future<PostingAction>>();
+            group1.add(pool.submit(() -> batcher.captureForDelivery(2, "o2", price)));
+            await().pollInterval(2, TimeUnit.MILLISECONDS).atMost(2, SECONDS).until(() -> batcher.queued() == 1);
+            for (int i = 3; i <= 17; i++) {
+                int buyer = i;
+                group1.add(pool.submit(() -> batcher.captureForDelivery(buyer, "o" + buyer, price)));
+            }
+            assertTrue(batch1Entered.await(3, SECONDS));
+            assertEquals(1, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            assertEquals(0, batcher.queued());
+
+            var group2 = new ArrayList<Future<PostingAction>>();
+            for (int i = 18; i <= 33; i++) {
+                int buyer = i;
+                group2.add(pool.submit(() -> batcher.captureForDelivery(buyer, "o" + buyer, price)));
+            }
+            await().atMost(2, SECONDS).until(() -> batcher.queued() == 16);
+            assertEquals(1, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+
+            release.countDown();
+            assertEquals(PostingAction.PUBLISH, first.get(2, SECONDS));
+            assertTrue(batch2Entered.await(3, SECONDS));
+            assertEquals(1, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            assertEquals(0, batcher.queued());
+
+            batch1Release.countDown();
+            batch2Release.countDown();
+            for (var item : group1) {
+                assertEquals(PostingAction.PUBLISH, item.get(3, SECONDS));
+            }
+            for (var item : group2) {
+                assertEquals(PostingAction.PUBLISH, item.get(3, SECONDS));
+            }
+            assertEquals(1, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            assertEquals(2, registry.get("mall.order.payment.capture.batches").counter().count());
+            assertEquals(32, registry.get("mall.order.payment.capture.batched").counter().count());
+            assertEquals(0, batcher.queued());
+            assertEquals(0, batcher.activeLanes());
+        } finally {
+            release.countDown();
+            batch1Release.countDown();
+            batch2Release.countDown();
+            registry.close();
+        }
+    }
+
+    @Test
+    void assistHandlesWithdrawAndFailedBatchWithoutLeakingWorkers() throws Exception {
+        var registry = new SimpleMeterRegistry();
+        var batchEntered = new CountDownLatch(1);
+        var batchRelease = new CountDownLatch(1);
+        var failure = new IllegalStateException("commit unknown");
+        try {
+            batcher = new LocalCaptureBatcher(tx, assistProfile(16), registry, 5000);
+            var price = new ConfirmedPayment(new BigDecimal("19.99"), null);
+            var first = blockDeferredLeader(1, price, start, release);
+            var group = new ArrayList<Future<PostingAction>>();
+            group.add(pool.submit(() -> batcher.captureForDelivery(2, "o2", price)));
+            await().pollInterval(2, TimeUnit.MILLISECONDS).atMost(2, SECONDS).until(() -> batcher.queued() == 1);
+            for (int i = 3; i <= 15; i++) {
+                int buyer = i;
+                group.add(pool.submit(() -> batcher.captureForDelivery(buyer, "o" + buyer, price)));
+            }
+            await().atMost(2, SECONDS).until(() -> batcher.queued() == 14);
+
+            var waiter = new AtomicReference<Thread>();
+            var withdrawn = pool.submit(() -> {
+                waiter.set(Thread.currentThread());
+                return batcher.captureForDelivery(16, "o16", price);
+            });
+            await().pollInterval(2, TimeUnit.MILLISECONDS).atMost(2, SECONDS).until(() -> batcher.queued() == 15);
+            waiter.get().interrupt();
+            var interrupted = assertThrows(ExecutionException.class, () -> withdrawn.get(2, SECONDS)).getCause();
+            assertTrue(interrupted.getCause() instanceof InterruptedException);
+            assertEquals(14, batcher.queued());
+            assertEquals(1, registry.get("mall.order.payment.capture.queue.exit").tag("reason", "interrupted").counter().count());
+
+            group.add(pool.submit(() -> batcher.captureForDelivery(17, "o17", price)));
+            await().pollInterval(2, TimeUnit.MILLISECONDS).atMost(2, SECONDS).until(() -> batcher.queued() == 15);
+            assertEquals(0, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+
+            when(tx.tryConfirmedCaptureBatch(anyList())).thenAnswer(invocation -> {
+                assertEquals(16, invocation.getArgument(0, List.class).size());
+                batchEntered.countDown();
+                assertTrue(batchRelease.await(5, SECONDS));
+                throw failure;
+            });
+            group.add(pool.submit(() -> batcher.captureForDelivery(18, "o18", price)));
+            assertTrue(batchEntered.await(3, SECONDS));
+            assertEquals(1, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            assertEquals(0, batcher.queued());
+
+            batchRelease.countDown();
+            assertSame(failure, assertThrows(ExecutionException.class, () -> group.get(0).get(3, SECONDS)).getCause());
+            for (int i = 1; i < group.size(); i++) {
+                var follower = group.get(i);
+                assertSame(failure, assertThrows(ExecutionException.class, () -> follower.get(3, SECONDS)).getCause().getCause());
+            }
+            release.countDown();
+            assertEquals(PostingAction.PUBLISH, first.get(2, SECONDS));
+            assertEquals(16, registry.get("mall.order.payment.capture.failures").counter().count());
+            verify(tx, never()).tryConfirmedCapture(2L, "o2", price);
+            verify(tx, never()).tryConfirmedCapture(16L, "o16", price);
+            assertEquals(0, batcher.queued());
+            assertEquals(0, batcher.activeLanes());
+
+            when(tx.tryConfirmedCapture(19L, "o19", price)).thenReturn(true);
+            assertEquals(PostingAction.PUBLISH, batcher.captureForDelivery(19L, "o19", price));
+            assertEquals(1, registry.get("mall.order.payment.capture.assist.starts").counter().count());
+            assertEquals(0, batcher.activeLanes());
+        } finally {
+            release.countDown();
+            batchRelease.countDown();
+            registry.close();
+        }
+    }
 }

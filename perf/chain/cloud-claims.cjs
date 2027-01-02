@@ -3,6 +3,7 @@ const { request, credential, setup, id, idleSockets, close, port } = require('./
 
 const cohortStride = 300000;
 const wideRates = new Set([2000, 2250, 2500, 3000, 4000]);
+const boundedCatchupRates = new Set([4000, 6000, 8000, 10000]);
 const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
 
 function validate(first, rate, seconds, wide = false, fixedWalletRate = null) {
@@ -285,21 +286,30 @@ async function yieldAtStartup(target, tick, now, pause, yieldOnce) {
 
 async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary,
                      wide = false, pacing = null, available = null, diagnostics = null, fixedWalletRate = null, tailSpinMs = 5,
-                     explore = false, firstPace = 'off') {
+                     explore = false, firstPace = 'off', catchupPolicy = 'legacy') {
   validate(first, rate, seconds, wide, fixedWalletRate);
   if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
   const fixedProbe = fixedWalletRate === rate && wide && pacing === 'tick' && available !== null;
   if (explore && !fixedProbe) throw new Error('invalid_exploration');
   if (!['off', 'observe', 'paced'].includes(firstPace) ||
       (firstPace !== 'off' && (!fixedProbe || explore || rate < 4000))) throw new Error('invalid_first_pace');
+  if (!['legacy', 'bounded', 'flush'].includes(catchupPolicy) ||
+      (catchupPolicy === 'bounded' && (!fixedProbe || explore || !boundedCatchupRates.has(rate))) ||
+      (catchupPolicy === 'flush' && (!fixedProbe || explore || ![2000, 3000].includes(rate) || seconds !== 30))) {
+    throw new Error('invalid_catchup');
+  }
   let paceStartup = firstPace === 'paced';
   const startupWindowMs = 100;
   const startupTransitionMs = 2;
   const startupSpacing = (1000 / rate) * 0.9;
   const responseBatch = 16;
+  const boundedCatchup = catchupPolicy === 'bounded';
+  const catchupMaxBatch = boundedCatchup ? Math.ceil(rate / 32) : responseBatch;
+  const catchupMaxRunMs = boundedCatchup ? 4 : 0;
   let shifted = 0;
   let resume;
   let consecutive = 0;
+  let turnStart = null;
   const limit = wide ? 1536 : 256;
   const ids = Array.isArray(template) ? template : [template];
   if (![1, 10].includes(ids.length) || !ids.every(id) || new Set(ids).size !== ids.length ||
@@ -334,6 +344,10 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     max_launch_lag_us: 0, max_write_lag_us: 0, turns: 0,
   };
   if (startup) writes.startup = startup;
+  const catchup = (rate === 4000 || boundedCatchup) && fixedProbe && !explore
+    ? { policy: catchupPolicy, max_batch: catchupMaxBatch, max_run_ms: catchupMaxRunMs, max_turn_ms: 0, yields: 0 }
+    : null;
+  if (catchup) writes.catchup = catchup;
   if (explore) writes.exploration = { late_resets: 0, capacity_waits: 0, capacity_wait_ms: 0, offset_ms: 0 };
   const connection = () => ({ count: 0, total_write_us: 0, max_write_us: 0, over_100ms: 0 });
   if (pacing) {
@@ -386,6 +400,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
       if (paceStartup && index > 0 && (tick < due || (tick - due <= 100 && pending.size < limit))) {
         do {
           consecutive = 0;
+          turnStart = null;
           if (startupSlot) startup.turns++;
           tick = await yieldAtStartup(target, tick, now, pause, yieldOnce);
         } while (tick < target && !stop);
@@ -393,14 +408,26 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     }
     if (!paceStartup && fixedProbe && consecutive >= responseBatch && tick >= due && end - tick > 10 &&
         tick - due <= 100 && pending.size < limit) {
-      await yieldLoop();
-      writes.boundary.responseTurns++;
-      if (startupSlot) startup.turns++;
-      consecutive = 0;
-      tick = now();
+      const turnElapsed = turnStart === null ? 0 : Math.max(0, tick - turnStart);
+      if (!boundedCatchup || pending.size >= limit / 4 || consecutive >= catchupMaxBatch || turnElapsed >= catchupMaxRunMs) {
+        if (catchup && turnStart !== null) {
+          catchup.max_turn_ms = Math.max(catchup.max_turn_ms, milliseconds(turnElapsed));
+        }
+        await yieldLoop();
+        writes.boundary.responseTurns++;
+        if (catchup) catchup.yields = writes.boundary.responseTurns;
+        if (startupSlot) startup.turns++;
+        consecutive = 0;
+        turnStart = null;
+        tick = now();
+      }
     }
     while (tick < due && !stop) {
+      if (catchup && turnStart !== null) {
+        catchup.max_turn_ms = Math.max(catchup.max_turn_ms, milliseconds(Math.max(0, tick - turnStart)));
+      }
       consecutive = 0;
+      turnStart = null;
       const remaining = due - tick;
       const trace = timing && end - tick <= 25 ? timing.wait(tick, due) : null;
       if (end - tick <= 10 && remaining < 3) {
@@ -469,6 +496,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
       startup.launched++;
       startup.max_launch_lag_us = Math.max(startup.max_launch_lag_us, Math.ceil(lag * 1000));
     }
+    if (consecutive === 0) turnStart = start + sent;
     consecutive++;
     const observeWrite = pacing ? reused => observedWrite(index, planned, sent, reused, startupSlot) : undefined;
     const path = paths[Math.floor(index / 2) % paths.length];
@@ -504,7 +532,19 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     pending.add(job);
     peak = Math.max(peak, pending.size);
   }
+  if (catchup && turnStart !== null) {
+    catchup.max_turn_ms = Math.max(catchup.max_turn_ms, milliseconds(Math.max(0, now() - turnStart)));
+  }
   if (stop && timing) timing.close();
+  if ((boundedCatchup || catchupPolicy === 'flush') && !stop && writes.observed < launched) {
+    const missing = launched - writes.observed;
+    const remaining = Math.floor((end - now()) * 1000);
+    await new Promise(resolve => process.nextTick(resolve));
+    const flush = { missing, outstanding: launched - writes.observed, before_us: remaining,
+      after_us: Math.floor((end - now()) * 1000) };
+    if (boundedCatchup) catchup.final_flush = flush;
+    else writes.boundary.final_flush = flush;
+  }
   await Promise.all(pending);
   const cpu = process.cpuUsage(initialCpu);
   const finished = now();
@@ -600,6 +640,7 @@ function preconnectAllowed(env) {
     && env.WALLET_REDIS_SCALE === 'true' && env.WALLET_ARM === 'redis'
     && env.WALLET_SCHEDULE === undefined && env.WALLET_CEILING === undefined
     && env.WALLET_AUTH === undefined && env.WALLET_STEADY === undefined && env.WALLET_BURST_RATE === undefined
+    && env.WALLET_CATCHUP === undefined && env.WALLET_LADDER === undefined
     && env.GITHUB_EVENT_NAME === 'workflow_dispatch' && env.RUNNER_OS === 'Linux'
     && env.CLAIM_CAPACITY_RUN === 'true' && env.CHECKOUT_SCALE === 'true'
     && (!env.CHECKOUT_ROUTE || env.CHECKOUT_ROUTE === 'gateway');

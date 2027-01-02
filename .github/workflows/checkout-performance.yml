@@ -17,7 +17,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-direct-wallet, component-direct-wallet-reverse, component-redis-wallet, component-redis-wallet-reverse, component-redis-scale, component-redis-scale-reverse, component-redis-width, component-redis-width-reverse, component-redis-explore, component-redis-explore-reverse, component-wallet-kafka, component-wallet-kafka-reverse, component-wallet-fanout, component-wallet-fanout-reverse, component-wallet-clock, component-wallet-clock-reverse, component-wallet-intake, component-wallet-intake-reverse, component-wallet-listen, component-wallet-listen-reverse, component-wallet-target, component-wallet-target-reverse, component-wallet-pool, component-wallet-pool-reverse, component-wallet-prime, component-wallet-prime-reverse, component-wallet-refresh, component-wallet-refresh-reverse, component-wallet-grace, component-wallet-grace-reverse, component-wallet-restart, component-wallet-checkout, component-wallet-trade, component-wallet-fill, component-wallet-fill-reverse, component-wallet-ceiling, component-wallet-burst, component-wallet-auth, component-wallet-auth-reverse, component-green, component-create, component-plain, component-cancel, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-capture-pair, component-capture-reverse, component-notify-pair, component-notify-reverse, component-expedite-pair, component-expedite-reverse, component-bind-pair, component-bind-reverse, component-admit-pair, component-admit-reverse, component-quota-pair, component-quota-reverse, component-lanes-pair, component-lanes-reverse, component-pay-poll, component-pay-poll-reverse, component-pay-workers, component-pay-workers-reverse, component-pay-width, component-pay-width-reverse, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, component-redemption-pair, component-redemption-reverse, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-direct-wallet, component-direct-wallet-reverse, component-redis-wallet, component-redis-wallet-reverse, component-redis-scale, component-redis-scale-reverse, component-redis-width, component-redis-width-reverse, component-redis-explore, component-redis-explore-reverse, component-wallet-kafka, component-wallet-kafka-reverse, component-wallet-fanout, component-wallet-fanout-reverse, component-wallet-clock, component-wallet-clock-reverse, component-wallet-intake, component-wallet-intake-reverse, component-wallet-listen, component-wallet-listen-reverse, component-wallet-target, component-wallet-target-reverse, component-wallet-pool, component-wallet-pool-reverse, component-wallet-prime, component-wallet-prime-reverse, component-wallet-catchup, component-wallet-catchup-reverse, component-wallet-servlet, component-wallet-servlet-reverse, component-wallet-lanes, component-wallet-lanes-reverse, component-wallet-reuse, component-wallet-reuse-reverse, component-wallet-ladder, component-wallet-ramp, component-wallet-refresh, component-wallet-refresh-reverse, component-wallet-grace, component-wallet-grace-reverse, component-wallet-restart, component-wallet-checkout, component-wallet-trade, component-wallet-p0, component-wallet-cost, component-wallet-cost-pair, component-wallet-capacity, component-event-batch, component-event-ack, component-event-idle, component-event-created, component-event-intake, component-event-jit, component-event-cpu, component-event-coupon-fetch, component-event-coupon-reverse, component-event-debit, component-event-debit-reverse, component-event-wallet-fetch, component-event-wallet-reverse, component-event-hold, component-event-hold-reverse, component-event-submit, component-event-submit-reverse, component-event-index, component-event-index-reverse, component-event-share, component-event-share-reverse, component-event-compat, component-event-compat-reverse, component-event-assist, component-event-assist-reverse, component-event-broker, component-event-broker-reverse, component-event-order-fetch, component-event-order-fetch-reverse, component-event-order-offset, component-event-order-offset-reverse, component-event-order-one, component-event-order-one-reverse, component-event-merchant, component-event-merchant-reverse, component-event-order-codec, component-event-order-codec-reverse, component-event-headers, component-event-headers-reverse, component-event-crypto, component-event-crypto-reverse, component-event-kafka-poll, component-event-kafka-poll-reverse, component-event-order-fast, component-event-order-fast-reverse, component-event-low-write, component-event-low-write-reverse, component-event-lean-poll, component-event-lean-poll-reverse, component-event-async-batch, component-event-async-batch-reverse, component-event-lean-broker, component-event-lean-broker-reverse, component-event-idle-converge, component-event-idle-converge-reverse, component-event-local-quota, component-event-local-quota-reverse, component-activity-collision, component-activity-reverse, component-wallet-fill, component-wallet-fill-reverse, component-wallet-ceiling, component-wallet-burst, component-wallet-auth, component-wallet-auth-reverse, component-green, component-create, component-plain, component-cancel, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-capture-pair, component-capture-reverse, component-notify-pair, component-notify-reverse, component-expedite-pair, component-expedite-reverse, component-bind-pair, component-bind-reverse, component-admit-pair, component-admit-reverse, component-quota-pair, component-quota-reverse, component-lanes-pair, component-lanes-reverse, component-pay-poll, component-pay-poll-reverse, component-pay-workers, component-pay-workers-reverse, component-pay-width, component-pay-width-reverse, component-pay-submit, component-pay-submit-reverse, component-pay-assist, component-pay-assist-reverse, component-pay-merchant, component-pay-merchant-reverse, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, component-redemption-pair, component-redemption-reverse, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
         default: smoke
         required: true
       wallet_java_samples:
@@ -89,10 +89,18 @@ jobs:
     if: (github.event_name == 'workflow_dispatch' && inputs.mode != 'component-wallet-clock' && inputs.mode != 'component-wallet-clock-reverse') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: ${{ inputs.mode == 'component-wallet-p0' && 4 || 2 }}
       matrix:
         include: >-
           ${{ fromJSON(
+            (inputs.mode == 'component-activity-collision' || inputs.mode == 'component-activity-reverse') &&
+            '[{"mode":"component-orders","lanes":4}]' ||
+            (inputs.mode == 'component-wallet-capacity' || inputs.mode == 'component-event-batch' || inputs.mode == 'component-event-ack' || inputs.mode == 'component-event-idle' || inputs.mode == 'component-event-created' || inputs.mode == 'component-event-intake' || inputs.mode == 'component-event-jit' || inputs.mode == 'component-event-cpu' || inputs.mode == 'component-event-coupon-fetch' || inputs.mode == 'component-event-coupon-reverse' || inputs.mode == 'component-event-debit' || inputs.mode == 'component-event-debit-reverse' || inputs.mode == 'component-event-wallet-fetch' || inputs.mode == 'component-event-wallet-reverse' || inputs.mode == 'component-event-hold' || inputs.mode == 'component-event-hold-reverse' || inputs.mode == 'component-event-submit' || inputs.mode == 'component-event-submit-reverse' || inputs.mode == 'component-event-index' || inputs.mode == 'component-event-index-reverse' || inputs.mode == 'component-event-share' || inputs.mode == 'component-event-share-reverse' || inputs.mode == 'component-event-compat' || inputs.mode == 'component-event-compat-reverse' || inputs.mode == 'component-event-assist' || inputs.mode == 'component-event-assist-reverse' || inputs.mode == 'component-event-broker' || inputs.mode == 'component-event-broker-reverse' || inputs.mode == 'component-event-order-fetch' || inputs.mode == 'component-event-order-fetch-reverse' || inputs.mode == 'component-event-order-offset' || inputs.mode == 'component-event-order-offset-reverse' || inputs.mode == 'component-event-order-one' || inputs.mode == 'component-event-order-one-reverse' || inputs.mode == 'component-event-merchant' || inputs.mode == 'component-event-merchant-reverse' || inputs.mode == 'component-event-order-codec' || inputs.mode == 'component-event-order-codec-reverse' || inputs.mode == 'component-event-headers' || inputs.mode == 'component-event-headers-reverse' || inputs.mode == 'component-event-crypto' || inputs.mode == 'component-event-crypto-reverse' || inputs.mode == 'component-event-kafka-poll' || inputs.mode == 'component-event-kafka-poll-reverse' || inputs.mode == 'component-event-order-fast' || inputs.mode == 'component-event-order-fast-reverse' || inputs.mode == 'component-event-low-write' || inputs.mode == 'component-event-low-write-reverse' || inputs.mode == 'component-event-lean-poll' || inputs.mode == 'component-event-lean-poll-reverse' || inputs.mode == 'component-event-async-batch' || inputs.mode == 'component-event-async-batch-reverse' || inputs.mode == 'component-event-lean-broker' || inputs.mode == 'component-event-lean-broker-reverse' || inputs.mode == 'component-event-idle-converge' || inputs.mode == 'component-event-idle-converge-reverse' || inputs.mode == 'component-event-local-quota' || inputs.mode == 'component-event-local-quota-reverse') &&
+            '[{"mode":"smoke","lanes":4}]' ||
+            (inputs.mode == 'component-wallet-cost' || inputs.mode == 'component-wallet-cost-pair') &&
+            '[{"mode":"smoke","lanes":4}]' ||
+            inputs.mode == 'component-wallet-p0' &&
+            '[{"mode":"smoke","lanes":1,"arm":"control"},{"mode":"smoke","lanes":1,"arm":"p0"},{"mode":"smoke","lanes":4,"arm":"p0"},{"mode":"smoke","lanes":8,"arm":"p0"}]' ||
             (inputs.mode == 'component-wallet-checkout' || inputs.mode == 'component-wallet-trade') &&
             '[{"mode":"smoke","lanes":1}]' ||
             contains(github.event.pull_request.body, '[checkout-issuer-verified]') &&
@@ -101,7 +109,7 @@ jobs:
             '[{"mode":"claims-fast","lanes":1},{"mode":"issuer-journey","lanes":1,"order":"issued","wallet":true},{"mode":"claims-async-burst","lanes":1,"order":"async-burst"}]' ||
             (inputs.mode == 'checkout-paths' || inputs.mode == 'checkout-grace' || inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-window' || inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-hotspots' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') &&
             '[{"mode":"checkout-paths","lanes":1}]' ||
-            (inputs.mode == 'component-direct-wallet' || inputs.mode == 'component-direct-wallet-reverse' || inputs.mode == 'component-redis-wallet' || inputs.mode == 'component-redis-wallet-reverse' || inputs.mode == 'component-redis-scale' || inputs.mode == 'component-redis-scale-reverse' || inputs.mode == 'component-redis-width' || inputs.mode == 'component-redis-width-reverse' || inputs.mode == 'component-redis-explore' || inputs.mode == 'component-redis-explore-reverse' || inputs.mode == 'component-wallet-kafka' || inputs.mode == 'component-wallet-kafka-reverse' || inputs.mode == 'component-wallet-fanout' || inputs.mode == 'component-wallet-fanout-reverse' || inputs.mode == 'component-wallet-intake' || inputs.mode == 'component-wallet-intake-reverse' || inputs.mode == 'component-wallet-listen' || inputs.mode == 'component-wallet-listen-reverse' || inputs.mode == 'component-wallet-target' || inputs.mode == 'component-wallet-target-reverse' || inputs.mode == 'component-wallet-pool' || inputs.mode == 'component-wallet-pool-reverse' || inputs.mode == 'component-wallet-prime' || inputs.mode == 'component-wallet-prime-reverse' || inputs.mode == 'component-wallet-refresh' || inputs.mode == 'component-wallet-refresh-reverse' || inputs.mode == 'component-wallet-grace' || inputs.mode == 'component-wallet-grace-reverse' || inputs.mode == 'component-wallet-restart' || inputs.mode == 'component-wallet-fill' || inputs.mode == 'component-wallet-fill-reverse' || inputs.mode == 'component-wallet-ceiling' || inputs.mode == 'component-wallet-burst' || inputs.mode == 'component-wallet-auth' || inputs.mode == 'component-wallet-auth-reverse') &&
+            (inputs.mode == 'component-direct-wallet' || inputs.mode == 'component-direct-wallet-reverse' || inputs.mode == 'component-redis-wallet' || inputs.mode == 'component-redis-wallet-reverse' || inputs.mode == 'component-redis-scale' || inputs.mode == 'component-redis-scale-reverse' || inputs.mode == 'component-redis-width' || inputs.mode == 'component-redis-width-reverse' || inputs.mode == 'component-redis-explore' || inputs.mode == 'component-redis-explore-reverse' || inputs.mode == 'component-wallet-kafka' || inputs.mode == 'component-wallet-kafka-reverse' || inputs.mode == 'component-wallet-fanout' || inputs.mode == 'component-wallet-fanout-reverse' || inputs.mode == 'component-wallet-intake' || inputs.mode == 'component-wallet-intake-reverse' || inputs.mode == 'component-wallet-listen' || inputs.mode == 'component-wallet-listen-reverse' || inputs.mode == 'component-wallet-target' || inputs.mode == 'component-wallet-target-reverse' || inputs.mode == 'component-wallet-pool' || inputs.mode == 'component-wallet-pool-reverse' || inputs.mode == 'component-wallet-prime' || inputs.mode == 'component-wallet-prime-reverse' || inputs.mode == 'component-wallet-catchup' || inputs.mode == 'component-wallet-catchup-reverse' || inputs.mode == 'component-wallet-servlet' || inputs.mode == 'component-wallet-servlet-reverse' || inputs.mode == 'component-wallet-lanes' || inputs.mode == 'component-wallet-lanes-reverse' || inputs.mode == 'component-wallet-reuse' || inputs.mode == 'component-wallet-reuse-reverse' || inputs.mode == 'component-wallet-ladder' || inputs.mode == 'component-wallet-ramp' || inputs.mode == 'component-wallet-refresh' || inputs.mode == 'component-wallet-refresh-reverse' || inputs.mode == 'component-wallet-grace' || inputs.mode == 'component-wallet-grace-reverse' || inputs.mode == 'component-wallet-restart' || inputs.mode == 'component-wallet-fill' || inputs.mode == 'component-wallet-fill-reverse' || inputs.mode == 'component-wallet-ceiling' || inputs.mode == 'component-wallet-burst' || inputs.mode == 'component-wallet-auth' || inputs.mode == 'component-wallet-auth-reverse') &&
             '[{"mode":"component-direct-wallet","lanes":1}]' ||
             (inputs.mode == 'component-issuer' || inputs.mode == 'component-pools' || inputs.mode == 'component-preload') &&
             '[{"mode":"component-issuer","lanes":1}]' ||
@@ -115,7 +123,7 @@ jobs:
             '[{"mode":"component-orders","lanes":1}]' ||
             inputs.mode == 'component-green' &&
             '[{"mode":"component-green","lanes":1}]' ||
-            (inputs.mode == 'component-pay' || inputs.mode == 'component-pay-poll' || inputs.mode == 'component-pay-poll-reverse' || inputs.mode == 'component-pay-workers' || inputs.mode == 'component-pay-workers-reverse' || inputs.mode == 'component-pay-width' || inputs.mode == 'component-pay-width-reverse') &&
+            (inputs.mode == 'component-pay' || inputs.mode == 'component-pay-poll' || inputs.mode == 'component-pay-poll-reverse' || inputs.mode == 'component-pay-workers' || inputs.mode == 'component-pay-workers-reverse' || inputs.mode == 'component-pay-width' || inputs.mode == 'component-pay-width-reverse' || inputs.mode == 'component-pay-submit' || inputs.mode == 'component-pay-submit-reverse' || inputs.mode == 'component-pay-assist' || inputs.mode == 'component-pay-assist-reverse' || inputs.mode == 'component-pay-merchant' || inputs.mode == 'component-pay-merchant-reverse') &&
             '[{"mode":"component-pay","lanes":1}]' ||
             inputs.mode == 'merchant-drain' &&
             '[{"mode":"merchant-drain","lanes":1}]' ||
@@ -205,7 +213,7 @@ jobs:
             '[{"mode":"capacity","lanes":1},{"mode":"capacity","lanes":8}]' ||
             '[{"mode":"smoke","lanes":1}]') }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (inputs.mode == 'component-wallet-trade' || inputs.mode == 'component-plain') && 35 || startsWith(inputs.mode, 'component-poll') && 60 || inputs.mode == 'component-wallet-burst' && 16 || matrix.mode == 'component-direct-wallet' && 40 || (startsWith(inputs.mode, 'component-capture-') || startsWith(inputs.mode, 'component-notify-') || startsWith(inputs.mode, 'component-expedite-') || startsWith(inputs.mode, 'component-bind-') || startsWith(inputs.mode, 'component-admit-') || startsWith(inputs.mode, 'component-quota-') || startsWith(inputs.mode, 'component-lanes-')) && 90 || inputs.mode == 'checkout-charges' && 85 || startsWith(inputs.issuer_control, 'striped-') && 45 || (inputs.mode == 'component-green' || matrix.mode == 'component-wallet') && 50 || matrix.mode == 'checkout-paths' && 65 || (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes' || matrix.mode == 'claims-routing' || matrix.mode == 'claims-lock' || matrix.mode == 'claims-threads' || matrix.mode == 'claims-snapshots' || matrix.mode == 'claims-preflight' || matrix.mode == 'claims-overlap' || matrix.mode == 'claims-pacing') && 55 || 25 }}
+    timeout-minutes: ${{ (inputs.mode == 'component-event-created' || inputs.mode == 'component-event-intake' || inputs.mode == 'component-event-jit' || inputs.mode == 'component-event-coupon-fetch' || inputs.mode == 'component-event-coupon-reverse' || inputs.mode == 'component-event-debit' || inputs.mode == 'component-event-debit-reverse' || inputs.mode == 'component-event-wallet-fetch' || inputs.mode == 'component-event-wallet-reverse' || inputs.mode == 'component-event-hold' || inputs.mode == 'component-event-hold-reverse' || inputs.mode == 'component-event-submit' || inputs.mode == 'component-event-submit-reverse' || inputs.mode == 'component-event-index' || inputs.mode == 'component-event-index-reverse' || inputs.mode == 'component-event-share' || inputs.mode == 'component-event-share-reverse' || inputs.mode == 'component-event-compat' || inputs.mode == 'component-event-compat-reverse' || inputs.mode == 'component-event-assist' || inputs.mode == 'component-event-assist-reverse' || inputs.mode == 'component-event-broker' || inputs.mode == 'component-event-broker-reverse' || inputs.mode == 'component-event-order-fetch' || inputs.mode == 'component-event-order-fetch-reverse' || inputs.mode == 'component-event-order-offset' || inputs.mode == 'component-event-order-offset-reverse' || inputs.mode == 'component-event-order-one' || inputs.mode == 'component-event-order-one-reverse' || inputs.mode == 'component-event-merchant' || inputs.mode == 'component-event-merchant-reverse' || inputs.mode == 'component-event-order-codec' || inputs.mode == 'component-event-order-codec-reverse' || inputs.mode == 'component-event-headers' || inputs.mode == 'component-event-headers-reverse' || inputs.mode == 'component-event-crypto' || inputs.mode == 'component-event-crypto-reverse' || inputs.mode == 'component-event-kafka-poll' || inputs.mode == 'component-event-kafka-poll-reverse' || inputs.mode == 'component-event-order-fast' || inputs.mode == 'component-event-order-fast-reverse' || inputs.mode == 'component-event-low-write' || inputs.mode == 'component-event-low-write-reverse' || inputs.mode == 'component-event-lean-poll' || inputs.mode == 'component-event-lean-poll-reverse' || inputs.mode == 'component-event-async-batch' || inputs.mode == 'component-event-async-batch-reverse' || inputs.mode == 'component-event-lean-broker' || inputs.mode == 'component-event-lean-broker-reverse' || inputs.mode == 'component-event-idle-converge' || inputs.mode == 'component-event-idle-converge-reverse' || inputs.mode == 'component-event-local-quota' || inputs.mode == 'component-event-local-quota-reverse') && 58 || ((inputs.mode == 'component-wallet-capacity' || inputs.mode == 'component-event-cpu' || inputs.mode == 'component-event-batch' || inputs.mode == 'component-event-ack' || inputs.mode == 'component-event-idle' || (inputs.mode == 'component-activity-collision' || inputs.mode == 'component-activity-reverse') || inputs.mode == 'component-wallet-cost' || inputs.mode == 'component-wallet-cost-pair') || inputs.mode == 'component-wallet-p0') && 35 || (inputs.mode == 'component-wallet-trade' || inputs.mode == 'component-plain') && 35 || startsWith(inputs.mode, 'component-poll') && 60 || inputs.mode == 'component-wallet-burst' && 16 || matrix.mode == 'component-direct-wallet' && 40 || (startsWith(inputs.mode, 'component-capture-') || startsWith(inputs.mode, 'component-notify-') || startsWith(inputs.mode, 'component-expedite-') || startsWith(inputs.mode, 'component-bind-') || startsWith(inputs.mode, 'component-admit-') || startsWith(inputs.mode, 'component-quota-') || startsWith(inputs.mode, 'component-lanes-')) && 90 || inputs.mode == 'checkout-charges' && 85 || startsWith(inputs.issuer_control, 'striped-') && 45 || (inputs.mode == 'component-green' || matrix.mode == 'component-wallet') && 50 || matrix.mode == 'checkout-paths' && 65 || (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes' || matrix.mode == 'claims-routing' || matrix.mode == 'claims-lock' || matrix.mode == 'claims-threads' || matrix.mode == 'claims-snapshots' || matrix.mode == 'claims-preflight' || matrix.mode == 'claims-overlap' || matrix.mode == 'claims-pacing') && 55 || 25 }}
     env:
       MODE: ${{ matrix.mode }}
       SUITE: ${{ inputs.mode }}
@@ -545,6 +553,18 @@ jobs:
             component-wallet-pool-reverse) arms=(pool2p intake2p) ;;
             component-wallet-prime) arms=(intake2p prime2p) ;;
             component-wallet-prime-reverse) arms=(prime2p intake2p) ;;
+            component-wallet-catchup) arms=(prime2p catchup2p) ;;
+            component-wallet-catchup-reverse) arms=(catchup2p prime2p) ;;
+            component-wallet-servlet) arms=(catchup2p wide2p) ;;
+            component-wallet-servlet-reverse) arms=(wide2p catchup2p) ;;
+            component-wallet-lanes) arms=(catchup2p lanes2p) ;;
+            component-wallet-lanes-reverse) arms=(lanes2p catchup2p) ;;
+            component-wallet-reuse) arms=(catchup2p reuse2p) ;;
+            component-wallet-reuse-reverse) arms=(reuse2p catchup2p) ;;
+            component-wallet-ladder|component-wallet-ramp)
+              CHECKOUT_SECOND_STACK=false python3 -B perf/chain/cloud_direct_wallet.py catchup2p
+              exit 0
+              ;;
             component-wallet-refresh) arms=(kafka2p refresh2p) ;;
             component-wallet-refresh-reverse) arms=(refresh2p kafka2p) ;;
             component-wallet-grace) arms=(kafka2p grace2p) ;;
@@ -582,6 +602,10 @@ jobs:
             target/wallet-intake2p.json
             target/wallet-pool2p.json
             target/wallet-prime2p.json
+            target/wallet-catchup2p.json
+            target/wallet-wide2p.json
+            target/wallet-lanes2p.json
+            target/wallet-reuse2p.json
             target/wallet-refresh2p.json
             target/wallet-grace2p.json
             target/wallet-listen2p.json
@@ -603,8 +627,15 @@ jobs:
         run: |
           node --test perf/chain/cloud-component.test.cjs perf/chain/cloud-orders.test.cjs perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
           python3 -B -m unittest discover -s perf/chain -p test_cloud_orders.py
-          python3 -B scripts/ci_maven.py -B -ntp -pl mall-order-service,mall-seckill-service -am -Dskip.ut=true -Djacoco.skip=true package
-          python3 -B perf/chain/cloud_orders.py
+          if [[ "$SUITE" == component-activity-collision || "$SUITE" == component-activity-reverse ]]; then
+            node --test perf/chain/cloud-collision.test.cjs
+            python3 -B -m unittest discover -s perf/chain -p test_cloud_collision.py
+            python3 -B scripts/ci_maven.py -B -ntp -pl mall-gateway,mall-order-service,mall-seckill-service -am -Dskip.ut=true -Djacoco.skip=true package
+            python3 -B perf/chain/cloud_collision.py
+          else
+            python3 -B scripts/ci_maven.py -B -ntp -pl mall-order-service,mall-seckill-service -am -Dskip.ut=true -Djacoco.skip=true package
+            python3 -B perf/chain/cloud_orders.py
+          fi
       - name: Distinguish issuer flow capacity from delivery latency
         if: matrix.mode == 'component-issuer' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
         env:
@@ -784,7 +815,7 @@ jobs:
               raise SystemExit('Gateway failure and recovery checks incomplete')
           PY
       - name: Verify session resets and compatibility readers under long polls
-        if: (inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') && runner.environment == 'github-hosted'
+        if: (inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay' || inputs.mode == 'component-event-compat') && runner.environment == 'github-hosted'
         run: |
           python3 -B - <<'PY'
           import os
@@ -800,6 +831,8 @@ jobs:
               expected.append('mixedOutboxAcknowledgmentsRejectAliasesSkipBusyRowsAndPreserveUnsentEvents')
           options = [f'-Dmall.order.kafka.{prefix}fetch-{setting}' for prefix in ('', 'durable-')
                      for setting in ('min-bytes=1', 'max-wait-ms=500')]
+          if os.environ['SUITE'] == 'component-event-compat':
+              options.extend(['-Dmall.order.kafka.compatibility-workers=1', '-Dspring.kafka.listener.concurrency=2'])
           subprocess.run([sys.executable, '-B', 'scripts/ci_maven.py', '-B', '-ntp', '-pl', 'mall-order-service', '-am',
                           '-Dskip.ut=true', '-Djacoco.skip=true', '-Dfailsafe.failIfNoSpecifiedTests=false',
                           *options, '-Dit.test=OrderServiceIntegrationIT#' + '+'.join(expected), 'verify'], check=True)
@@ -892,10 +925,31 @@ jobs:
         if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey' && matrix.mode != 'merchant-drain' && !startsWith(matrix.mode, 'component-') && matrix.mode != 'checkout-paths' }}
         env:
           CHECKOUT_SECOND_STACK: ${{ (matrix.mode == 'priority-on' || matrix.mode == 'efficiency-workers') && 'true' || 'false' }}
+          MATRIX_ARM: ${{ matrix.arm }}
         run: |
-          if [[ "$SUITE" == component-wallet-checkout || "$SUITE" == component-wallet-trade ]]; then
+          if [[ "$SUITE" == component-wallet-capacity || "$SUITE" == component-event-batch || "$SUITE" == component-event-ack || "$SUITE" == component-event-idle || "$SUITE" == component-event-created || "$SUITE" == component-event-intake || "$SUITE" == component-event-jit || "$SUITE" == component-event-cpu || "$SUITE" == component-event-coupon-fetch || "$SUITE" == component-event-coupon-reverse || "$SUITE" == component-event-debit || "$SUITE" == component-event-debit-reverse || "$SUITE" == component-event-wallet-fetch || "$SUITE" == component-event-wallet-reverse || "$SUITE" == component-event-hold || "$SUITE" == component-event-hold-reverse || "$SUITE" == component-event-submit || "$SUITE" == component-event-submit-reverse || "$SUITE" == component-event-index || "$SUITE" == component-event-index-reverse || "$SUITE" == component-event-share || "$SUITE" == component-event-share-reverse || "$SUITE" == component-event-compat || "$SUITE" == component-event-compat-reverse || "$SUITE" == component-event-assist || "$SUITE" == component-event-assist-reverse || "$SUITE" == component-event-broker || "$SUITE" == component-event-broker-reverse || "$SUITE" == component-event-order-fetch || "$SUITE" == component-event-order-fetch-reverse || "$SUITE" == component-event-order-offset || "$SUITE" == component-event-order-offset-reverse || "$SUITE" == component-event-order-one || "$SUITE" == component-event-order-one-reverse || "$SUITE" == component-event-merchant || "$SUITE" == component-event-merchant-reverse || "$SUITE" == component-event-order-codec || "$SUITE" == component-event-order-codec-reverse || "$SUITE" == component-event-headers || "$SUITE" == component-event-headers-reverse || "$SUITE" == component-event-crypto || "$SUITE" == component-event-crypto-reverse || "$SUITE" == component-event-kafka-poll || "$SUITE" == component-event-kafka-poll-reverse || "$SUITE" == component-event-order-fast || "$SUITE" == component-event-order-fast-reverse || "$SUITE" == component-event-low-write || "$SUITE" == component-event-low-write-reverse || "$SUITE" == component-event-lean-poll || "$SUITE" == component-event-lean-poll-reverse || "$SUITE" == component-event-async-batch || "$SUITE" == component-event-async-batch-reverse || "$SUITE" == component-event-lean-broker || "$SUITE" == component-event-lean-broker-reverse || "$SUITE" == component-event-idle-converge || "$SUITE" == component-event-idle-converge-reverse || "$SUITE" == component-event-local-quota || "$SUITE" == component-event-local-quota-reverse ]]; then
+            python3 -B -m unittest discover -s perf/chain -p test_cloud_wallet_capacity.py
+            if [[ "$SUITE" == component-event-batch || "$SUITE" == component-event-ack || "$SUITE" == component-event-idle || "$SUITE" == component-event-created || "$SUITE" == component-event-intake || "$SUITE" == component-event-jit || "$SUITE" == component-event-cpu || "$SUITE" == component-event-coupon-fetch || "$SUITE" == component-event-coupon-reverse || "$SUITE" == component-event-debit || "$SUITE" == component-event-debit-reverse || "$SUITE" == component-event-wallet-fetch || "$SUITE" == component-event-wallet-reverse || "$SUITE" == component-event-hold || "$SUITE" == component-event-hold-reverse || "$SUITE" == component-event-submit || "$SUITE" == component-event-submit-reverse || "$SUITE" == component-event-index || "$SUITE" == component-event-index-reverse || "$SUITE" == component-event-share || "$SUITE" == component-event-share-reverse || "$SUITE" == component-event-compat || "$SUITE" == component-event-compat-reverse || "$SUITE" == component-event-assist || "$SUITE" == component-event-assist-reverse || "$SUITE" == component-event-broker || "$SUITE" == component-event-broker-reverse || "$SUITE" == component-event-order-fetch || "$SUITE" == component-event-order-fetch-reverse || "$SUITE" == component-event-order-offset || "$SUITE" == component-event-order-offset-reverse || "$SUITE" == component-event-order-one || "$SUITE" == component-event-order-one-reverse || "$SUITE" == component-event-merchant || "$SUITE" == component-event-merchant-reverse || "$SUITE" == component-event-order-codec || "$SUITE" == component-event-order-codec-reverse || "$SUITE" == component-event-headers || "$SUITE" == component-event-headers-reverse || "$SUITE" == component-event-crypto || "$SUITE" == component-event-crypto-reverse || "$SUITE" == component-event-kafka-poll || "$SUITE" == component-event-kafka-poll-reverse || "$SUITE" == component-event-order-fast || "$SUITE" == component-event-order-fast-reverse || "$SUITE" == component-event-low-write || "$SUITE" == component-event-low-write-reverse || "$SUITE" == component-event-lean-poll || "$SUITE" == component-event-lean-poll-reverse || "$SUITE" == component-event-async-batch || "$SUITE" == component-event-async-batch-reverse || "$SUITE" == component-event-lean-broker || "$SUITE" == component-event-lean-broker-reverse || "$SUITE" == component-event-idle-converge || "$SUITE" == component-event-idle-converge-reverse || "$SUITE" == component-event-local-quota || "$SUITE" == component-event-local-quota-reverse ]]; then
+              python3 -B -m unittest discover -s perf/chain -p test_cloud_event_pair.py
+              if [[ "$SUITE" == component-event-order-codec || "$SUITE" == component-event-order-codec-reverse ]]; then
+                python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_threads.py
+                python3 -B -m unittest discover -s perf/chain -p test_cloud_direct_wallet.py
+              fi
+              python3 -B -m unittest discover -s perf/chain -p test_cloud_background.py
+              python3 -B perf/chain/cloud_event_pair.py
+            else
+              CHECKOUT_BATCH_PROFILE=baseline python3 -B perf/chain/cloud_wallet_capacity.py
+            fi
+          elif [[ "$SUITE" == component-wallet-cost || "$SUITE" == component-wallet-cost-pair ]]; then
             python3 -B -m unittest discover -s perf/chain -p test_cloud_wallet_checkout.py
-            python3 -B perf/chain/cloud_wallet_checkout.py
+            python3 -B -m unittest discover -s perf/chain -p test_cloud_wallet_cost.py
+            python3 -B -m unittest discover -s perf/chain -p test_cloud_profile.py
+            python3 -B -m unittest discover -s perf/chain -p test_cloud_expiry.py
+            python3 -B -m unittest discover -s perf/chain -p test_cloud_paths.py
+            python3 -B perf/chain/cloud_wallet_cost.py
+          elif [[ "$SUITE" == component-wallet-checkout || "$SUITE" == component-wallet-trade || "$SUITE" == component-wallet-p0 ]]; then
+            python3 -B -m unittest discover -s perf/chain -p test_cloud_wallet_checkout.py
+            WALLET_P0_ARM="$MATRIX_ARM" python3 -B perf/chain/cloud_wallet_checkout.py --lanes ${{ matrix.lanes }}
           else
             python3 -B perf/chain/cloud_checkout.py --mode "$MODE" --lanes ${{ matrix.lanes }}
           fi
@@ -921,6 +975,28 @@ jobs:
               raise SystemExit("Payment broker interruption test did not pass")
           print("Verified pending charge and exactly one merchant posting following broker recovery")
           PY
+      - name: Verify merchant fetch recovery across broker loss, expiry and duplicate delivery
+        if: matrix.mode == 'component-recovery' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
+        env:
+          MALL_ISOLATED_PAYMENT_COMPARISON: 'true'
+          MALL_ORDER_PAYMENT_MERCHANT_FETCH_WAIT_MS: '64'
+        run: |
+          python3 -B - <<'PY'
+          import subprocess
+          import sys
+          from xml.etree.ElementTree import parse
+          methods = ['merchantRecoveryUsesRequestedFetch', 'merchantBrokerInterruptionKeepsPaymentDurable',
+                     'merchantRecoveryAcrossExpiryAndDuplicateDelivery']
+          selector = '-Dit.test=OrderServiceIntegrationIT#' + '+'.join(methods)
+          subprocess.run([sys.executable, '-B', 'scripts/ci_maven.py', '-B', '-ntp', '-pl',
+                          'mall-order-service', '-am', '-Dskip.ut=true', '-Djacoco.skip=true',
+                          '-Dfailsafe.failIfNoSpecifiedTests=false', selector, 'verify'], check=True)
+          cases = parse('mall-order-service/target/failsafe-reports/TEST-com.mall.order.OrderServiceIntegrationIT.xml').findall('testcase')
+          if sorted(c.get('name').split('(')[0] for c in cases) != sorted(methods):
+              raise SystemExit('Missing merchant fetch recovery scenarios')
+          if any(c.find(tag) is not None for c in cases for tag in ('skipped', 'failure', 'error')):
+              raise SystemExit('Merchant fetch recovery failed')
+          PY
       - name: Check checkout panel queries against the deployment Prometheus version
         if: (matrix.mode == 'efficiency-workers' || matrix.mode == 'smoke') && !cancelled()
         run: |
@@ -930,7 +1006,7 @@ jobs:
         if: always() && !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey' && matrix.mode != 'component-direct-wallet'
         uses: actions/upload-artifact@v6
         with:
-          name: checkout-${{ matrix.mode }}-${{ matrix.lanes }}-${{ github.run_attempt }}
+          name: checkout-${{ matrix.arm && format('{0}-', matrix.arm) || '' }}${{ matrix.mode }}-${{ matrix.lanes }}-${{ github.run_attempt }}
           path: target/checkout-cloud.json
           if-no-files-found: warn
           retention-days: 7
@@ -963,15 +1039,17 @@ jobs:
               raise SystemExit("Order and settlement checks were incomplete")
           PY
       - name: Check receipt ownership, recovery or payment batch models
-        if: ${{ !cancelled() && (matrix.mode == 'component-recovery' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') && runner.environment == 'github-hosted' }}
+        if: ${{ !cancelled() && (matrix.mode == 'component-recovery' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-capture' || inputs.mode == 'component-pay-assist' || inputs.mode == 'component-pay-merchant' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') && runner.environment == 'github-hosted' }}
         run: |
           jar="$RUNNER_TEMP/checkout-tla2tools.jar"
           bash scripts/verified-tla.sh "$jar"
           cd formal/models
           models=(OrderShardBatchRouting OrderRelayFairScan SeckillProtocol)
           if [[ "$SUITE" == component-recovery ]]; then
-            models=(PaymentRecoveryScan LocalChannelPayment)
-          elif [[ "$SUITE" == checkout-capture ]]; then
+            models=(PaymentRecoveryScan LocalChannelPayment AsyncMerchantPayment PostingQuarantine)
+          elif [[ "$SUITE" == component-pay-merchant ]]; then
+            models=(PaymentCaptureBatch AsyncMerchantPayment OrderShardBatchRouting)
+          elif [[ "$SUITE" == checkout-capture || "$SUITE" == component-pay-assist ]]; then
             models=(PaymentCaptureBatch OrderPaymentDeadline OrderShardBatchRouting)
           elif [[ "$SUITE" == checkout-sales ]]; then
             models=(SalesContributionLock SalesGroupProgress OrderCreationSignal)

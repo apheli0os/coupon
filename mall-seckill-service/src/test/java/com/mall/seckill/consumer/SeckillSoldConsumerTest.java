@@ -9,9 +9,12 @@ import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.service.AdmissionInventory;
 import com.mall.seckill.service.OrderCreationSignals;
 import com.mall.seckill.mapper.SoldContribution;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
@@ -20,6 +23,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -77,6 +81,61 @@ class SeckillSoldConsumerTest {
         verify(mapper, never()).contributions(anyLong(), anyList());
         verifyNoInteractions(admissions);
         assertEquals(2.0, metrics.get("mall.seckill.sales.fast.rows").counter().count());
+        assertEquals(1.0, metrics.get("mall.seckill.sales.entry.batches").counter().count());
+        assertEquals(3.0, metrics.get("mall.seckill.sales.entry.messages").counter().count());
+    }
+
+    @Test
+    void entryCountersCoverDefaultPathIgnoreInvalidAndCancelAndSkipFailures() {
+        var metrics = new SimpleMeterRegistry();
+        consumer.configureSales(false, metrics);
+        when(manager.getTransaction(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> new SimpleTransactionStatus());
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        var validA = durableSale("A");
+        var validB = durableSale("B");
+        var missingOrderId = durableSale(null);
+        var missingActivity = durableSale("C");
+        missingActivity.setActivityId(null);
+
+        consumer.onSoldBatch(Arrays.asList(validA, null, missingOrderId, missingActivity, validB));
+        assertEquals(1.0, metrics.get("mall.seckill.sales.entry.batches").counter().count());
+        assertEquals(2.0, metrics.get("mall.seckill.sales.entry.messages").counter().count());
+
+        consumer.onSoldBatch(null);
+        consumer.onSoldBatch(List.of());
+        consumer.onSoldBatch(Arrays.asList(null, missingOrderId, missingActivity));
+        consumer.onCancelBatch(List.of(validA));
+        assertEquals(1.0, metrics.get("mall.seckill.sales.entry.batches").counter().count());
+        assertEquals(2.0, metrics.get("mall.seckill.sales.entry.messages").counter().count());
+
+        when(mapper.lockActivity(1)).thenReturn(null);
+        assertThrows(IllegalStateException.class, () -> consumer.onSoldBatch(List.of(durableSale("D"))));
+        assertEquals(1.0, metrics.get("mall.seckill.sales.entry.batches").counter().count());
+        assertEquals(2.0, metrics.get("mall.seckill.sales.entry.messages").counter().count());
+
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        when(mapper.contributions(1, List.of("A"))).thenReturn(List.of(new SoldContribution("A", 3)));
+        consumer.onSoldBatch(List.of(validA));
+        verify(mapper, times(1)).addContributions(1, 6);
+        verify(mapper, times(1)).addContributions(anyLong(), anyInt());
+        assertEquals(2.0, metrics.get("mall.seckill.sales.entry.batches").counter().count());
+        assertEquals(3.0, metrics.get("mall.seckill.sales.entry.messages").counter().count());
+    }
+
+    @Test
+    void failingEntryMetricsNeverBreakNotificationOrCauseReplay() {
+        var registry = mock(MeterRegistry.class);
+        var failingCounter = mock(Counter.class);
+        org.mockito.Mockito.doThrow(new IllegalStateException("meter down")).when(failingCounter).increment();
+        when(registry.counter(org.mockito.ArgumentMatchers.anyString())).thenReturn(failingCounter);
+        var signals = mock(OrderCreationSignals.class);
+        consumer.configureSales(false, registry);
+        consumer.attachSignals(signals);
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        var batch = List.of(durableSale("E"));
+        consumer.onSoldBatch(batch);
+        verify(mapper).addContributions(1, 3);
+        verify(signals).afterCreation(batch);
     }
 
     @Test
@@ -373,6 +432,35 @@ class SeckillSoldConsumerTest {
         verify(admissions, times(2)).delivered(1, List.of("sql", "explicit", "legacy"));
         verify(admissions, times(2)).delivered(0, List.of("ordinary"));
         verify(mapper, never()).lockActivity(0);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void configuresOptionalSalesFetchBatchPropertiesWithValidation() {
+        assertArrayEquals(new String[0], consumer.salesFetchProperties());
+
+        var meters = new SimpleMeterRegistry();
+        ObjectProvider<MeterRegistry> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(meters);
+        try {
+            consumer.configureSalesFetch(100, 0, provider);
+            assertArrayEquals(new String[]{"fetch.max.wait.ms=100", "fetch.min.bytes=8192"},
+                    consumer.salesFetchProperties());
+            assertEquals(100.0, meters.get("mall.seckill.sales.fetch_wait_ms").gauge().value());
+
+            consumer.configureSalesFetch(80, 4096, null);
+            assertArrayEquals(new String[]{"fetch.max.wait.ms=80", "fetch.min.bytes=4096"},
+                    consumer.salesFetchProperties());
+
+            consumer.configureSalesFetch(0, 2048, null);
+            assertArrayEquals(new String[]{"fetch.min.bytes=2048"}, consumer.salesFetchProperties());
+
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureSalesFetch(-1, 0, null));
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureSalesFetch(501, 0, null));
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureSalesFetch(0, -1, null));
+        } finally {
+            meters.close();
+        }
     }
 
     private SeckillOrderMessage message(String id) {

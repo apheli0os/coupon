@@ -1,5 +1,6 @@
 package com.mall.gateway.filter;
 
+import com.mall.gateway.filter.BacklogAdmission.SalesPolicy;
 import com.mall.gateway.filter.BacklogAdmission.State;
 import com.mall.gateway.filter.BacklogAdmission.Step;
 import org.junit.jupiter.api.Test;
@@ -99,6 +100,43 @@ class BacklogAdmissionTest {
             }
             assertEquals(expected[sample], passed);
         }
+    }
+
+    @Test
+    void salesPolicyParsingAcceptsConfiguredModesAndRejectsInvalidValues() {
+        assertEquals(SalesPolicy.ENFORCE, SalesPolicy.parse("enforce"));
+        assertEquals(SalesPolicy.OBSERVE, SalesPolicy.parse(" OBSERVE "));
+        assertThrows(IllegalArgumentException.class, () -> SalesPolicy.parse("bypass"));
+        assertThrows(IllegalArgumentException.class, () -> SalesPolicy.parse(null));
+    }
+
+    @Test
+    void observeSalesPolicyIgnoresSalesLagAndDrainsOnOrderLagOnly() {
+        var readyWithoutSales = observation(0, -1, true, true, false);
+        State open = State.COLD.next(readyWithoutSales, 3, SalesPolicy.OBSERVE);
+        assertEquals(Step.OPEN, open.step());
+
+        State limited = open.next(observation(12, -1, true, false, false), 0, SalesPolicy.OBSERVE);
+        assertEquals(Step.LIMITED, limited.step());
+        State drainingOrdersWithGrowingSales = limited.next(observation(10, 9, true, false, false), 0, SalesPolicy.OBSERVE);
+        assertEquals(Step.LIMITED, drainingOrdersWithGrowingSales.step());
+        State flatOrdersWithDrainingSales = drainingOrdersWithGrowingSales.next(
+                observation(10, 1, true, false, false), 0, SalesPolicy.OBSERVE);
+        assertEquals(Step.PROBE, flatOrdersWithDrainingSales.step());
+
+        State paused = flatOrdersWithDrainingSales.next(observation(15, -1, true, false, true), 0, SalesPolicy.OBSERVE);
+        assertEquals(Step.PAUSED, paused.step());
+        assertEquals(Step.PAUSED, paused.next(observation(12, 0, true, false, false), 0, SalesPolicy.OBSERVE).step());
+        State one = paused.next(readyWithoutSales, 1, SalesPolicy.OBSERVE);
+        State two = one.next(readyWithoutSales, 2, SalesPolicy.OBSERVE);
+        assertEquals(Step.PROBE, one.step());
+        assertEquals(Step.LIMITED, two.step());
+        assertEquals(Step.OPEN, two.next(readyWithoutSales, 3, SalesPolicy.OBSERVE).step());
+
+        assertEquals(Step.COLD, open.next(observation(0, 0, false, false, true), 0, SalesPolicy.OBSERVE).step());
+        assertEquals(Step.COLD, open.next(observation(-1, 0, true, false, false), 0, SalesPolicy.OBSERVE).step());
+        assertEquals(Step.COLD, State.COLD.next(readyWithoutSales, 1, SalesPolicy.OBSERVE).step());
+        assertEquals(Step.COLD, State.COLD.next(observation(12, -1, true, false, false), 0, SalesPolicy.OBSERVE).step());
     }
 
     @Test

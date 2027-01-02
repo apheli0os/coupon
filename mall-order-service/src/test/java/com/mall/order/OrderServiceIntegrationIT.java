@@ -15,6 +15,7 @@ import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.OrderListItem;
 import com.mall.order.domain.dto.PaymentReceipt;
 import com.mall.order.domain.entity.SeckillOrder;
+import com.mall.order.job.OrderEventRelay;
 import com.mall.order.mapper.KafkaDurableRecordMapper;
 import com.mall.order.mapper.LocalPaymentMapper;
 import com.mall.order.mapper.SeckillOrderMapper;
@@ -56,9 +57,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
+import org.springframework.kafka.support.SendResult;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
@@ -69,6 +72,8 @@ import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
@@ -77,11 +82,14 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -148,7 +156,7 @@ class OrderServiceIntegrationIT {
         registry.add("spring.task.scheduling.enabled", () -> "false");
         registry.add("mall.order.reservation-scan-initial-ms", () -> "3600000");
         registry.add("mall.kafka.topic.partitions", () -> "1");
-        registry.add("spring.kafka.listener.concurrency", () -> "1");
+        registry.add("spring.kafka.listener.concurrency", () -> System.getProperty("spring.kafka.listener.concurrency", "1"));
         registry.add("spring.datasource.url", MYSQL::getJdbcUrl);
         registry.add("spring.datasource.username", MYSQL::getUsername);
         registry.add("spring.datasource.password", MYSQL::getPassword);
@@ -294,6 +302,7 @@ class OrderServiceIntegrationIT {
     @Test
     void compatibilityReadersResumeCommittedOffsetsAndProcessBacklogsAfterReassignment(
             @Autowired KafkaListenerEndpointRegistry registry) throws Exception {
+        boolean singleCompatibilityWorker = "1".equals(System.getProperty("mall.order.kafka.compatibility-workers"));
         try (var admin = org.apache.kafka.clients.admin.Admin.create(
                 Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
             for (boolean durable : List.of(false, true)) {
@@ -317,6 +326,9 @@ class OrderServiceIntegrationIT {
                 try {
                     await().atMost(Duration.ofSeconds(30)).until(() -> listener.getAssignedPartitions() != null
                             && listener.getAssignedPartitions().contains(shard));
+                    if (singleCompatibilityWorker) {
+                        assertSingleReader(admin, listener, group);
+                    }
                     long initial = publishCompatibilityOrder(topic, first);
                     awaitCompatibilityCommit(admin, group, shard, initial, first);
                     listener.stop();
@@ -329,6 +341,9 @@ class OrderServiceIntegrationIT {
                             .get(5, TimeUnit.SECONDS).get(shard).offset());
                     listener.start();
                     awaitCompatibilityCommit(admin, group, shard, queued, second);
+                    if (singleCompatibilityWorker) {
+                        assertSingleReader(admin, listener, group);
+                    }
                     long latest = publishCompatibilityOrder(topic, live);
                     awaitCompatibilityCommit(admin, group, shard, latest, live);
                     assertEquals(3, jdbcTemplate.queryForObject(
@@ -342,6 +357,16 @@ class OrderServiceIntegrationIT {
                 }
             }
         }
+    }
+
+    private static void assertSingleReader(org.apache.kafka.clients.admin.Admin admin,
+                                           org.springframework.kafka.listener.MessageListenerContainer listener,
+                                           String group) throws Exception {
+        var concurrent = org.junit.jupiter.api.Assertions.assertInstanceOf(
+                org.springframework.kafka.listener.ConcurrentMessageListenerContainer.class, listener);
+        assertEquals(1, concurrent.getConcurrency());
+        assertEquals(1, concurrent.getContainers().size());
+        assertEquals(1, admin.describeConsumerGroups(List.of(group)).all().get(5, TimeUnit.SECONDS).get(group).members().size());
     }
 
     private SeckillOrderMessage compatibilityOrder(boolean durable, long activity, long user) {
@@ -673,6 +698,108 @@ class OrderServiceIntegrationIT {
                 assertEquals(1, orderMapper.paymentStatus(owner.orderId(), owner.userId()));
                 assertEquals(request.confirmation().payAmount(), charge.capturedAmount());
                 assertEquals(charge.capturedAmount(), ledger.capturedAmount());
+                assertEquals(State.PAID, ledger.state());
+                assertEquals(Reason.SETTLED, ledger.reason());
+            }
+        } finally {
+            meters.close();
+            for (var row : owners) {
+                jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", row.userId(), row.orderId());
+            }
+            deleteBatchPaymentOrders(owners.toArray(Delivery[]::new));
+        }
+    }
+
+    private LocalPaymentTransactions wideMerchantChannel(MeterRegistry meters) {
+        var environment = new MockEnvironment()
+                .withProperty("mall.order.payment.combined-read", "true")
+                .withProperty("mall.order.payment.async-posting", "true")
+                .withProperty("mall.order.payment.merchant-bulk-sql", "true")
+                .withProperty("mall.order.payment.merchant-batch-size", "32");
+        var proxy = new ProxyFactory(new LocalPaymentTransactions(orderMapper, paymentMapper, environment, meters));
+        var advice = new TransactionInterceptor();
+        advice.setTransactionManager(transactions.getTransactionManager());
+        advice.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
+        proxy.addAdvice(advice);
+        return (LocalPaymentTransactions) proxy.getProxy();
+    }
+
+    @Test
+    void merchantWideBatchPostsOnceAndReplaysInMysql() {
+        var meters = new SimpleMeterRegistry();
+        var owners = new ArrayList<Delivery>();
+        var total = new BigDecimal("17.00");
+        try {
+            var wide = wideMerchantChannel(meters);
+            for (int i = 0; i < 50; i++) {
+                var owner = new Delivery(915900L + i, "merchant-wide-" + i);
+                owners.add(owner);
+                insertBatchPaymentOrder(owner, 94590L, total, total);
+                assertEquals(PostingAction.PUBLISH,
+                        channel.captureForDelivery(owner.userId(), owner.orderId(), new ConfirmedPayment(total, null)));
+            }
+            var batch17 = owners.subList(0, 17);
+            var batch32 = owners.subList(17, 49);
+            assertThrows(IllegalArgumentException.class, () -> channel.postCapturedBatch(batch17));
+            assertThrows(IllegalArgumentException.class, () -> wide.postCapturedBatch(owners.subList(0, 33)));
+
+            assertEquals(17, wide.postCapturedBatch(batch17));
+            assertEquals(0, wide.postCapturedBatch(batch17));
+            assertEquals(1, meters.get("mall.order.payment.merchant.bulk.batches").counter().count());
+            assertEquals(17, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+            assertEquals(1, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+            assertEquals(17, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+
+            jdbcTemplate.execute("""
+                    CREATE TRIGGER reject_wide_merchant_ledger BEFORE INSERT ON order_payment_ledger
+                    FOR EACH ROW BEGIN
+                        IF NEW.user_id = 915948 AND NEW.order_id = 'merchant-wide-48' THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Reject wide merchant ledger';
+                        END IF;
+                    END
+                    """);
+            try {
+                assertThrows(DataAccessException.class, () -> wide.postCapturedBatch(batch32));
+                assertEquals(32, jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM seckill_order WHERE user_id BETWEEN 915917 AND 915948 AND status=3",
+                        Integer.class));
+                assertEquals(0, jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM order_payment_ledger WHERE user_id BETWEEN 915917 AND 915948",
+                        Integer.class));
+                assertEquals(32, jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM local_channel_charge WHERE user_id BETWEEN 915917 AND 915948 AND next_attempt IS NOT NULL",
+                        Integer.class));
+                assertEquals(1, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+                assertEquals(17, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+            } finally {
+                jdbcTemplate.execute("DROP TRIGGER reject_wide_merchant_ledger");
+            }
+
+            assertEquals(32, wide.postCapturedBatch(batch32));
+            assertEquals(0, wide.postCapturedBatch(batch32));
+            assertEquals(2, meters.get("mall.order.payment.merchant.bulk.batches").counter().count());
+            assertEquals(49, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+            assertEquals(2, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+            assertEquals(49, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+
+            var mixed32 = owners.subList(18, 50);
+            assertEquals(1, wide.postCapturedBatch(mixed32));
+            assertEquals(0, wide.postCapturedBatch(mixed32));
+            assertEquals(2, meters.get("mall.order.payment.merchant.bulk.batches").counter().count());
+            assertEquals(49, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+            assertEquals(2, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+            assertEquals(49, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+
+            assertEquals(0, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM local_channel_charge WHERE user_id BETWEEN 915900 AND 915949 AND next_attempt IS NOT NULL",
+                    Integer.class));
+            for (var owner : owners) {
+                var charge = paymentMapper.charge(owner.userId(), owner.orderId());
+                var ledger = paymentMapper.ledger(owner.userId(), owner.orderId());
+                assertEquals(1, orderMapper.paymentStatus(owner.orderId(), owner.userId()));
+                assertEquals(total, charge.capturedAmount());
+                assertEquals(total, ledger.capturedAmount());
+                assertEquals(charge.capturedAt(), ledger.paidAt());
                 assertEquals(State.PAID, ledger.state());
                 assertEquals(Reason.SETTLED, ledger.reason());
             }
@@ -1618,6 +1745,21 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    @EnabledIfEnvironmentVariable(named = "MALL_ORDER_PAYMENT_MERCHANT_FETCH_WAIT_MS", matches = "64")
+    void merchantRecoveryUsesRequestedFetch(@Autowired KafkaListenerEndpointRegistry registry,
+                                            @Autowired MeterRegistry meters) {
+        var listener = MerchantPostingProbe.listener(registry);
+        var active = org.junit.jupiter.api.Assertions.assertInstanceOf(
+                org.springframework.kafka.listener.ConcurrentMessageListenerContainer.class, listener);
+        var settings = active.getContainerProperties();
+        assertTrue(settings.isSyncCommits());
+        assertEquals("false", settings.getKafkaConsumerProperties().getProperty("enable.auto.commit"));
+        assertEquals("4096", settings.getKafkaConsumerProperties().getProperty("fetch.min.bytes"));
+        assertEquals("64", settings.getKafkaConsumerProperties().getProperty("fetch.max.wait.ms"));
+        assertEquals(64.0, meters.get("mall.order.payment.merchant.fetch.wait.ms").gauge().value());
+    }
+
+    @Test
     void merchantRecoveryAcrossExpiryAndDuplicateDelivery(@Autowired KafkaListenerEndpointRegistry registry,
                                                           @Autowired MeterRegistry meters) throws Exception {
         var listener = MerchantPostingProbe.listener(registry);
@@ -1711,6 +1853,44 @@ class OrderServiceIntegrationIT {
                                   @Autowired org.springframework.core.env.Environment environment,
                                   @Autowired MerchantPostingTrace trace, @Autowired MeterRegistry meters) throws Exception {
         new MerchantPostingProbe(jdbcTemplate, orderService, channel, environment, trace, meters).compare(registry, factory);
+    }
+
+    @Test
+    void concurrentReceiptCapturesWithoutSharedSubmitLockKeepOneChargeAndOnePublish() throws Exception {
+        var row = new Delivery(910906L, "posting-it-peer");
+        var due = new BigDecimal("12.30");
+        var confirmed = new ConfirmedPayment(due, null);
+        var start = new java.util.concurrent.CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            insertBatchPaymentOrder(row, 94906L, due, due);
+            java.util.concurrent.Callable<LocalPaymentTransactions.PostingAction> attempt = () -> {
+                start.await(5, TimeUnit.SECONDS);
+                return channel.captureForDelivery(row.userId(), row.orderId(), confirmed);
+            };
+            var first = workers.submit(attempt);
+            var second = workers.submit(attempt);
+            var outcomes = List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
+            assertTrue(outcomes.contains(LocalPaymentTransactions.PostingAction.PUBLISH));
+            assertTrue(outcomes.contains(LocalPaymentTransactions.PostingAction.ALREADY_PENDING));
+            assertEquals(ResultCode.PARAM_ERROR.getCode(), assertThrows(BizException.class,
+                    () -> channel.captureForDelivery(row.userId(), row.orderId(), new ConfirmedPayment(BigDecimal.ONE, null))).getCode());
+            assertEquals(ResultCode.ORDER_AMOUNT_MISMATCH.getCode(), assertThrows(BizException.class,
+                    () -> channel.captureForDelivery(row.userId(), row.orderId(), ConfirmedPayment.parse("12.31", "NONE"))).getCode());
+            assertEquals(ResultCode.ORDER_NOT_FOUND.getCode(), assertThrows(BizException.class,
+                    () -> channel.captureForDelivery(row.userId() + 1, row.orderId(), confirmed)).getCode());
+            assertEquals(LocalPaymentTransactions.PostingAction.ALREADY_PENDING,
+                    channel.captureForDelivery(row.userId(), row.orderId(), confirmed));
+            assertEquals(3, orderMapper.paymentStatus(row.orderId(), row.userId()));
+            assertEquals(1, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM local_channel_charge WHERE user_id=? AND order_id=?",
+                    Integer.class, row.userId(), row.orderId()));
+            assertEquals(due, paymentMapper.charge(row.userId(), row.orderId()).capturedAmount());
+        } finally {
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+            deleteBatchPaymentOrders(row);
+        }
     }
 
     @Test
@@ -1937,6 +2117,157 @@ class OrderServiceIntegrationIT {
             pool.shutdownNow();
             assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
         }
+    }
+
+    @Test
+    void outboxCreatedAckReuseAfterMysqlSkipLockedPreservesConcurrentPaidEvent(
+            @Autowired OrderEventRelay scheduled) throws Exception {
+        synchronized (scheduled) {
+            exerciseSkippedCreation(new Delivery(945201L, "outbox-reuse-skip"), 94581L, false);
+        }
+    }
+
+    @Test
+    void outboxCreatedAckProcessLossReplaysSafelyWithoutDuplicateDatabaseUpdate(
+            @Autowired OrderEventRelay scheduled) throws Exception {
+        synchronized (scheduled) {
+            exerciseSkippedCreation(new Delivery(945202L, "outbox-reuse-restart"), 94582L, true);
+        }
+    }
+
+    private void exerciseSkippedCreation(Delivery row, long activityId, boolean restart) throws Exception {
+        var sent = new CopyOnWriteArrayList<String>();
+        var failPaid = new AtomicBoolean();
+        var broker = recordingOutboxKafka(sent, failPaid);
+        var mapper = scopedOutboxMapper(Set.of(row.orderId()));
+        String created = CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED + ":" + activityId;
+        var first = new SimpleMeterRegistry();
+        var second = new SimpleMeterRegistry();
+        try {
+            insertPendingCreatedOrder(row, activityId, BigDecimal.TEN);
+            var relay = createOutboxRelay(mapper, broker, first);
+            try {
+                assertEquals(1.0, first.get("mall.order.outbox.created.reuse.enabled").gauge().value());
+                publishWhileOrderLocked(relay, row);
+                assertEquals(List.of(created), sent);
+                assertEquals(1, orderMapper.findOwned(row.orderId(), row.userId()).getEventFlags());
+                assertCreatedCounts(first, 1, 1, 0, 0);
+                if (restart) {
+                    relay.destroy();
+                    relay = createOutboxRelay(mapper, broker, second);
+                    relay.publishPending();
+                    assertEquals(List.of(created, created), sent);
+                    assertCreatedCounts(second, 1, 0, 0, 1);
+                    assertNull(paymentMapper.charge(row.userId(), row.orderId()));
+                    assertNull(paymentMapper.ledger(row.userId(), row.orderId()));
+                } else {
+                    assertEquals(1, orderMapper.pay(row.orderId(), row.userId()));
+                    assertEquals(3, orderMapper.findOwned(row.orderId(), row.userId()).getEventFlags());
+                    failPaid.set(true);
+                    relay.publishPending();
+                    assertEquals(2, orderMapper.findOwned(row.orderId(), row.userId()).getEventFlags());
+                    assertEquals(List.of(created), sent);
+                    assertCreatedCounts(first, 1, 1, 1, 1);
+                    failPaid.set(false);
+                    relay.publishPending();
+                    assertEquals(List.of(created, CommonConstant.MQ_TOPIC_ORDER_PAID + ":" + row.orderId()), sent);
+                }
+                relay.publishPending();
+                var cleared = orderMapper.findOwned(row.orderId(), row.userId());
+                assertEquals(0, cleared.getEventFlags());
+                assertEquals(restart ? 0 : 1, cleared.getStatus());
+                assertEquals(0, orderMapper.acknowledgeEvents(1, List.of(cleared)));
+                assertEquals(2, sent.size());
+                assertCreatedCounts(restart ? second : first, 1, restart ? 0 : 1, restart ? 0 : 1, 1);
+            } finally {
+                relay.destroy();
+            }
+        } finally {
+            first.close();
+            second.close();
+            broker.destroy();
+            deleteBatchPaymentOrders(row);
+        }
+    }
+
+    private void publishWhileOrderLocked(OrderEventRelay relay, Delivery row) throws Exception {
+        try (var holder = java.sql.DriverManager.getConnection(
+                MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword())) {
+            holder.setAutoCommit(false);
+            try (var query = holder.prepareStatement(
+                    "SELECT event_flags FROM seckill_order WHERE order_id=? AND user_id=? FOR UPDATE")) {
+                query.setString(1, row.orderId());
+                query.setLong(2, row.userId());
+                try (var result = query.executeQuery()) {
+                    assertTrue(result.next());
+                    assertEquals(1, result.getInt(1));
+                }
+                relay.publishPending();
+            } finally {
+                holder.rollback();
+            }
+        }
+    }
+
+    private static void assertCreatedCounts(MeterRegistry meters, int sent, int skipped, int reused, int acked) {
+        assertEquals((double) sent, meters.get("mall.order.outbox.created.sent").functionCounter().count());
+        assertEquals((double) skipped, meters.get("mall.order.outbox.created.skipped").functionCounter().count());
+        assertEquals((double) reused, meters.get("mall.order.outbox.created.reused").functionCounter().count());
+        assertEquals((double) acked, meters.get("mall.order.outbox.created.acked").functionCounter().count());
+    }
+
+    private void insertPendingCreatedOrder(Delivery order, long activityId, BigDecimal amount) {
+        insertBatchPaymentOrder(order, activityId, amount, amount);
+        jdbcTemplate.update(
+                "UPDATE seckill_order SET event_flags = 1, quantity = 1, stock_bucket = ? WHERE user_id = ? AND order_id = ?",
+                SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET, order.userId(), order.orderId());
+    }
+
+    private KafkaTemplate<String, Object> recordingOutboxKafka(List<String> sent, AtomicBoolean failPaid) {
+        return new KafkaTemplate<>(kafka.getProducerFactory()) {
+            @Override
+            public CompletableFuture<SendResult<String, Object>> send(String topic, String key, Object data) {
+                if (failPaid.get() && CommonConstant.MQ_TOPIC_ORDER_PAID.equals(topic)) {
+                    return CompletableFuture.failedFuture(new IllegalStateException("paid send retry"));
+                }
+                return super.send(topic, key, data).whenComplete((result, error) -> {
+                    if (error == null) {
+                        sent.add(topic + ":" + key);
+                    }
+                });
+            }
+        };
+    }
+
+    private OrderEventRelay createOutboxRelay(SeckillOrderMapper mapper, KafkaTemplate<String, Object> broker,
+                                              MeterRegistry registry) {
+        var relay = new OrderEventRelay(mapper, broker, transactions, 512, 32);
+        var env = new MockEnvironment().withProperty("mall.order.outbox-reuse-created-ack", "true");
+        ReflectionTestUtils.invokeMethod(relay, "configureAcknowledgments", env);
+        ReflectionTestUtils.invokeMethod(relay, "bindMeters", registry);
+        return relay;
+    }
+
+    private SeckillOrderMapper scopedOutboxMapper(Set<String> orderIds) {
+        return (SeckillOrderMapper) Proxy.newProxyInstance(
+                SeckillOrderMapper.class.getClassLoader(),
+                new Class<?>[]{SeckillOrderMapper.class},
+                (proxy, method, args) -> {
+                    try {
+                        Object result = method.invoke(orderMapper, args);
+                        if (("pendingEventWindow".equals(method.getName()) || "pendingEvents".equals(method.getName()))
+                                && result instanceof List<?> rows) {
+                            return rows.stream()
+                                    .filter(SeckillOrder.class::isInstance)
+                                    .map(SeckillOrder.class::cast)
+                                    .filter(row -> orderIds.contains(row.getOrderId()))
+                                    .toList();
+                        }
+                        return result;
+                    } catch (InvocationTargetException error) {
+                        throw error.getCause();
+                    }
+                });
     }
 
     @Test

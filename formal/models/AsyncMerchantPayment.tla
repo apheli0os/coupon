@@ -15,6 +15,22 @@ vars == <<coreVars, batchVars>>
 
 BatchIds == {"a", "b", "c"}
 Buyers == {"owner", "other"}
+MerchantLimit(size, singleDatabase, asynchronous, bulk) ==
+    IF size \in 1..16 THEN size
+    ELSE IF size = 32 /\ singleDatabase /\ asynchronous /\ bulk THEN 32 ELSE 0
+PostingSliceSize(width, remaining) == IF remaining > width THEN width ELSE remaining
+MerchantWidthSafety ==
+    /\ \A n \in 0..33, singleDatabase, asynchronous, bulk \in BOOLEAN :
+        LET width == MerchantLimit(n, singleDatabase, asynchronous, bulk)
+        IN /\ (n \in 1..16 => width = n)
+           /\ (width > 16 <=> n = 32 /\ singleDatabase /\ asynchronous /\ bulk)
+           /\ (width # 0 => width = n)
+    /\ \A size \in 1..64, width \in {16, 32} :
+        LET full == (size - 1) \div width
+            tail == PostingSliceSize(width, size - full * width)
+        IN /\ tail \in 1..width /\ full * width + tail = size
+           /\ full + 1 <= (size + 15) \div 16
+ASSUME MerchantWidthSafety
 
 Init ==
     /\ asyncV2 \in {FALSE, TRUE}
@@ -85,11 +101,18 @@ SenderFull ==
 
 PublishMsg ==
     /\ asyncV2 /\ nextAttempt = "due" /\ mq = "empty"
-    /\ mq' = "msg"
+    /\ mq' \in {"msg", "fetching"}
     /\ nextAttempt' = "waiting"
     /\ acked' = FALSE
     /\ UNCHANGED <<asyncV2, orderIdentity, now, order, channel, amount, ledger,
                    coupon, stock, captured, refunded, paidEvent, capturedAt, settledAt, batchVars>>
+
+FetchReady ==
+    /\ asyncV2 /\ mq = "fetching"
+    /\ mq' = "msg"
+    /\ UNCHANGED <<asyncV2, orderIdentity, now, order, channel, amount, ledger,
+                   nextAttempt, acked, coupon, stock, captured, refunded,
+                   paidEvent, capturedAt, settledAt, batchVars>>
 
 LoseMsg ==
     /\ asyncV2 /\ mq \in {"msg", "dup"}
@@ -106,7 +129,7 @@ DupMsg ==
                    captured, refunded, paidEvent, capturedAt, settledAt, batchVars>>
 
 AckMsg ==
-    /\ asyncV2 /\ mq \in {"msg", "dup"} /\ ~acked
+    /\ asyncV2 /\ mq \in {"fetching", "msg", "dup"} /\ ~acked
     /\ acked' = TRUE
     /\ UNCHANGED mq
     /\ UNCHANGED <<asyncV2, orderIdentity, now, order, channel, amount, ledger,
@@ -247,7 +270,7 @@ ReplayBatch(id) ==
 CoreNext ==
     \/ ReadPendingReceipt
     \/ Tick \/ ApplyCoupon \/ DebitAsyncV2 \/ DebitSync
-    \/ SenderFull \/ PublishMsg \/ LoseMsg \/ DupMsg \/ AckMsg \/ DbRetryDue
+    \/ SenderFull \/ PublishMsg \/ FetchReady \/ LoseMsg \/ DupMsg \/ AckMsg \/ DbRetryDue
     \/ ChannelReverse \/ SettleFromDb("owner") \/ SettleFromDb("other")
     \/ SettleSync("owner") \/ SettleSync("other")
     \/ CompensateRefund \/ ExpireOrder \/ CancelOrder \/ ReleaseStock \/ ReplaySettled
@@ -263,6 +286,7 @@ Next == CoreNext \/ BatchNext
 Spec ==
     Init /\ [][Next]_vars
     /\ WF_vars(PublishMsg)
+    /\ WF_vars(FetchReady)
     /\ WF_vars(DbRetryDue)
     /\ SF_vars(SettleFromDb("owner"))
     /\ WF_vars(SettleSync("owner"))
@@ -283,6 +307,9 @@ DebitedAtomicCommit ==
     order = "debited" =>
         (asyncV2 /\ channel # "empty" /\ orderIdentity = "owned"
          /\ nextAttempt \in {"due", "waiting"})
+
+FetchRetainsObligation ==
+    mq = "fetching" => (order = "debited" /\ ledger = "empty" /\ nextAttempt = "waiting" /\ paidEvent = 0)
 
 DebitedBlocksStockRelease ==
     order = "debited" => stock = "held"

@@ -4,7 +4,10 @@ import com.mall.common.ResultCode;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.exception.BizException;
 import com.mall.common.exception.CouponClaimThrottledException;
+import com.mall.coupon.domain.entity.CouponTemplate;
+import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.domain.vo.CouponClaimReceipt;
 import com.mall.coupon.service.impl.CouponIssueLedger.Acceptance;
 import com.mall.coupon.service.impl.CouponIssueLedger.Outcome;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
@@ -13,8 +16,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -23,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -506,5 +512,209 @@ class CouponIssueBatcherTest {
         verify(metrics).observeBatchWait(eq("linger_interrupted"), anyLong());
         assertEquals(accepted(1), first.get(5, TimeUnit.SECONDS));
         assertEquals(0, target.inflight());
+    }
+
+    private static CouponTemplate activeRedisTemplate(long id) {
+        var template = new CouponTemplate();
+        template.setId(id);
+        template.setMerchantId(9L);
+        template.setRedisIssueEpoch("epoch");
+        template.setStatus(CouponEnums.TEMPLATE_ACTIVE);
+        template.setEndTime(LocalDateTime.now().plusDays(1));
+        template.setValidDays(1);
+        return template;
+    }
+
+    private static Outcome redisOutcome(long templateId, Request request) {
+        long claimId = 1000L + request.buyer();
+        var receipt = CouponClaimReceipt.of(claimId, true);
+        var issue = new CouponIssue(claimId, templateId, request.buyer(), 9L, request.key(), 0,
+                null, request.traceId(), 0, true);
+        return new Outcome(new Acceptance(issue, false, null, receipt), null);
+    }
+
+    @Test
+    void redisAdmissionLanesValidateBoundsAndReportBaselineAndEffectiveMetrics() {
+        var mockWallet = mock(RedisCouponWallet.class);
+        var baseline = new CouponIssueBatcher(ledger, metrics, 2, 4, 10000);
+        ReflectionTestUtils.setField(baseline, "redisWallet", mockWallet);
+        baseline.configureRedisAdmissionLanes(1, registry);
+        assertEquals(1.0, registry.get("mall.coupon.redis.wallet.admission.lanes").gauge().value());
+        assertEquals(0.0, registry.get("mall.coupon.redis.wallet.admission.secondary").counter().count());
+
+        assertThrows(IllegalArgumentException.class, () -> baseline.configureRedisAdmissionLanes(-1, registry));
+        assertThrows(IllegalArgumentException.class, () -> baseline.configureRedisAdmissionLanes(0, registry));
+        assertThrows(IllegalArgumentException.class, () -> baseline.configureRedisAdmissionLanes(3, registry));
+
+        var trial = new CouponIssueBatcher(ledger, metrics, 2, 4, 10000);
+        var trialMeters = new SimpleMeterRegistry();
+        try {
+            trial.configureRedisAdmissionLanes(2, trialMeters);
+            assertEquals(1.0, trialMeters.get("mall.coupon.redis.wallet.admission.lanes").gauge().value());
+            ReflectionTestUtils.setField(trial, "redisWallet", mockWallet);
+            assertEquals(2.0, trialMeters.get("mall.coupon.redis.wallet.admission.lanes").gauge().value());
+            assertEquals(0.0, trialMeters.get("mall.coupon.redis.wallet.admission.secondary").counter().count());
+            trial.configureBucketCount(2);
+            assertEquals(1.0, trialMeters.get("mall.coupon.redis.wallet.admission.lanes").gauge().value());
+        } finally {
+            trialMeters.close();
+        }
+    }
+
+    @Test
+    void coldAndWarmTicketsKeepBuyerAffinityInBothSubmissionModes() throws Exception {
+        verifyRedisLanes(false);
+        try (var asyncWorkers = new CouponAdmissionWorkers(2, 8, registry)) {
+            batcher.configureWorkers(asyncWorkers);
+            verifyRedisLanes(true);
+        }
+    }
+
+    private void verifyRedisLanes(boolean asynchronous) throws Exception {
+        var wallet = mock(RedisCouponWallet.class);
+        var template = activeRedisTemplate(44L);
+        var bothEntered = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        var oddAllocations = new AtomicInteger();
+        when(wallet.isHotActive(44L)).thenReturn(false, true);
+        when(wallet.forClaim(44L)).thenReturn(template);
+        when(wallet.accept(eq(template), any())).thenAnswer(call -> {
+            List<Request> batch = call.getArgument(1);
+            long buyer = batch.get(0).buyer();
+            if (buyer == 3L) {
+                oddAllocations.incrementAndGet();
+            }
+            if (buyer != 1L) {
+                bothEntered.countDown();
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+            }
+            return batch.stream().map(req -> redisOutcome(44L, req)).toList();
+        });
+        ReflectionTestUtils.setField(batcher, "redisWallet", wallet);
+        batcher.configureRedisAdmissionLanes(2, registry);
+        var secondary = registry.get("mall.coupon.redis.wallet.admission.secondary").counter();
+        double before = secondary.count();
+        assertEquals(1001L, batcher.accept(44L, 1L, "cold", CouponClaimThrottledException::new).issue().claimId());
+        assertEquals(before, secondary.count());
+        var even = requestGrant(2, asynchronous);
+        var odd = requestGrant(3, asynchronous);
+        assertTrue(bothEntered.await(5, TimeUnit.SECONDS));
+        var retry = requestGrant(3, asynchronous);
+        awaitDepth(batcher, 3);
+        assertEquals(2, batcher.activeLaneCount());
+        assertEquals(1, oddAllocations.get());
+        release.countDown();
+        assertEquals(1002L, even.get(5, TimeUnit.SECONDS).issue().claimId());
+        assertEquals(1003L, odd.get(5, TimeUnit.SECONDS).issue().claimId());
+        assertEquals(odd.get().walletReceipt(), retry.get(5, TimeUnit.SECONDS).walletReceipt());
+        assertEquals(2, oddAllocations.get());
+        assertEquals(before + 2, secondary.count());
+        assertEquals(0, batcher.inflight());
+        assertEquals(0, batcher.activeLaneCount());
+    }
+
+    private Future<Acceptance> requestGrant(long buyer, boolean asynchronous) {
+        if (asynchronous) {
+            return batcher.submit(44L, buyer, "K", CouponClaimThrottledException::new).toCompletableFuture();
+        }
+        return pool.submit(() -> batcher.accept(44L, buyer, "K", CouponClaimThrottledException::new));
+    }
+
+    @Test
+    void twoRedisLanesShareMaxInflightSkipOverflowCountAndRecoverAfterFailureAndFallback() throws Exception {
+        var template = activeRedisTemplate(44L);
+        var mockWallet = mock(RedisCouponWallet.class);
+        var evenEntered = new CountDownLatch(1);
+        var evenRelease = new CountDownLatch(1);
+        var oddEntered = new CountDownLatch(1);
+        var oddRelease = new CountDownLatch(1);
+        var boom = new IllegalStateException("secondary lane failed");
+
+        when(mockWallet.isHotActive(44L)).thenReturn(true, true, true, true, false);
+        when(mockWallet.forClaim(44L)).thenReturn(template);
+        when(mockWallet.accept(eq(template), any())).thenAnswer(call -> {
+            List<Request> batch = call.getArgument(1);
+            long buyer = batch.get(0).buyer();
+            if (buyer == 2L) {
+                evenEntered.countDown();
+                assertTrue(evenRelease.await(5, TimeUnit.SECONDS));
+            } else if (buyer == 1L) {
+                oddEntered.countDown();
+                assertTrue(oddRelease.await(5, TimeUnit.SECONDS));
+                throw boom;
+            }
+            return batch.stream().map(req -> redisOutcome(44L, req)).toList();
+        });
+
+        var bounded = new CouponIssueBatcher(ledger, metrics, 2, 2, 10000);
+        ReflectionTestUtils.setField(bounded, "redisWallet", mockWallet);
+        bounded.configureRedisAdmissionLanes(2, registry);
+
+        var evenCall = pool.submit(() -> bounded.accept(44L, 2L, "K2", CouponClaimThrottledException::new));
+        assertTrue(evenEntered.await(5, TimeUnit.SECONDS));
+        var oddCall = pool.submit(() -> bounded.accept(44L, 1L, "K1", CouponClaimThrottledException::new));
+        assertTrue(oddEntered.await(5, TimeUnit.SECONDS));
+        assertEquals(2, bounded.inflight());
+        assertEquals(1.0, registry.get("mall.coupon.redis.wallet.admission.secondary").counter().count());
+
+        assertThrows(CouponClaimThrottledException.class,
+                () -> bounded.accept(44L, 3L, "K3", CouponClaimThrottledException::new));
+        assertEquals(1.0, registry.get("mall.coupon.redis.wallet.admission.secondary").counter().count());
+        verify(metrics).record("admission_overflow", 1);
+
+        evenRelease.countDown();
+        oddRelease.countDown();
+        assertEquals(1002L, evenCall.get(5, TimeUnit.SECONDS).issue().claimId());
+        assertSame(boom, assertThrows(ExecutionException.class, () -> oddCall.get(5, TimeUnit.SECONDS)).getCause());
+        assertEquals(0, bounded.inflight());
+        assertEquals(0, bounded.activeLaneCount());
+
+        assertEquals(1005L, bounded.accept(44L, 5L, "K5", CouponClaimThrottledException::new).issue().claimId());
+        assertEquals(2.0, registry.get("mall.coupon.redis.wallet.admission.secondary").counter().count());
+
+        assertEquals(1007L, bounded.accept(44L, 7L, "K7", CouponClaimThrottledException::new).issue().claimId());
+        assertEquals(2.0, registry.get("mall.coupon.redis.wallet.admission.secondary").counter().count());
+        assertEquals(0, bounded.inflight());
+        assertEquals(0, bounded.activeLaneCount());
+    }
+
+    @Test
+    void defaultSingleRedisLaneKeepsOppositeParitiesOnOneLaneWithoutSecondaryCount() throws Exception {
+        var template = activeRedisTemplate(44L);
+        var mockWallet = mock(RedisCouponWallet.class);
+        var enteredSingle = new CountDownLatch(1);
+        var releaseSingle = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+
+        when(mockWallet.forClaim(44L)).thenReturn(template);
+        when(mockWallet.accept(eq(template), any())).thenAnswer(call -> {
+            List<Request> batch = call.getArgument(1);
+            if (calls.getAndIncrement() == 0) {
+                enteredSingle.countDown();
+                assertTrue(releaseSingle.await(5, TimeUnit.SECONDS));
+            }
+            return batch.stream().map(req -> redisOutcome(44L, req)).toList();
+        });
+
+        var baseline = new CouponIssueBatcher(ledger, metrics, 2, 4, 10000);
+        ReflectionTestUtils.setField(baseline, "redisWallet", mockWallet);
+        baseline.configureRedisAdmissionLanes(1, registry);
+        assertEquals(1.0, registry.get("mall.coupon.redis.wallet.admission.lanes").gauge().value());
+
+        var evenCall = pool.submit(() -> baseline.accept(44L, 2L, "K2", CouponClaimThrottledException::new));
+        assertTrue(enteredSingle.await(5, TimeUnit.SECONDS));
+        var oddCall = pool.submit(() -> baseline.accept(44L, 1L, "K1", CouponClaimThrottledException::new));
+        awaitDepth(baseline, 2);
+        assertEquals(1, baseline.activeLaneCount());
+        assertEquals(1, calls.get());
+        assertEquals(0.0, registry.get("mall.coupon.redis.wallet.admission.secondary").counter().count());
+
+        releaseSingle.countDown();
+        assertEquals(1002L, evenCall.get(5, TimeUnit.SECONDS).issue().claimId());
+        assertEquals(1001L, oddCall.get(5, TimeUnit.SECONDS).issue().claimId());
+        verify(mockWallet, never()).isHotActive(anyLong());
+        assertEquals(0.0, registry.get("mall.coupon.redis.wallet.admission.secondary").counter().count());
+        assertEquals(0, baseline.inflight());
+        assertEquals(0, baseline.activeLaneCount());
     }
 }

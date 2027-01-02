@@ -1099,3 +1099,392 @@ test('preloadedPool rejects wrong Kafka preconnect scopes and keeps burst and 25
     CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180',
   }, 24181), /unexpected_pool_host/);
 });
+
+test('bounded catchup yields up to 125 requests or 4ms while keeping legacy 16-request behavior unchanged', async () => {
+  async function runOverdue(policy, stepMs) {
+    let clock = 0;
+    let jumped = false;
+    return drive(first, 4000, 30, '123', async (user, path, key, write) => {
+      clock += stepMs;
+      write(true);
+      return accepted(user);
+    }, () => clock, async delay => {
+      if (!jumped && clock > 0) {
+        jumped = true;
+        clock += 40;
+        return;
+      }
+      if (clock >= 50) {
+        clock += 105;
+        return;
+      }
+      clock += delay;
+    }, undefined, true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', policy);
+  }
+
+  const legacy = await runOverdue('legacy', 0.01);
+  const bounded = await runOverdue('bounded', 0.01);
+  assert.equal(legacy.writes.catchup.policy, 'legacy');
+  assert.equal(legacy.writes.catchup.max_batch, 16);
+  assert.equal(legacy.writes.catchup.max_run_ms, 0);
+  assert.equal(legacy.writes.catchup.yields, legacy.writes.boundary.responseTurns);
+  assert.ok(legacy.writes.catchup.yields >= 9);
+  assert.ok(legacy.writes.catchup.max_turn_ms >= 0);
+
+  assert.equal(bounded.writes.catchup.policy, 'bounded');
+  assert.equal(bounded.writes.catchup.max_batch, 125);
+  assert.equal(bounded.writes.catchup.max_run_ms, 4);
+  assert.equal(bounded.writes.catchup.yields, bounded.writes.boundary.responseTurns);
+  assert.equal(bounded.writes.catchup.yields, 1);
+  assert.ok(bounded.writes.catchup.max_turn_ms >= 1.2 && bounded.writes.catchup.max_turn_ms < 4);
+  assert.equal(bounded.stop_at.reason, 'late');
+
+  const timeCapped = await runOverdue('bounded', 0.2);
+  assert.equal(timeCapped.writes.catchup.policy, 'bounded');
+  assert.equal(timeCapped.writes.catchup.yields, timeCapped.writes.boundary.responseTurns);
+  assert.ok(timeCapped.writes.catchup.yields >= 4);
+  assert.ok(timeCapped.writes.catchup.max_turn_ms >= 4);
+});
+
+test('bounded catchup still yields at 16 under high inflight and preserves 100ms, 1536 and tail cutoffs', async () => {
+  let clock = 0;
+  let jumped = false;
+  const held = [];
+  let released = false;
+  const highInflight = await drive(first, 4000, 30, '123', (user, path, key, write) => {
+    clock += 0.01;
+    write(true);
+    if (!released && user < first + 400) {
+      return new Promise(resolve => { held.push(() => resolve(accepted(user))); });
+    }
+    return Promise.resolve(accepted(user));
+  }, () => clock, async delay => {
+    if (!jumped && held.length >= 384) {
+      jumped = true;
+      setImmediate(() => {
+        released = true;
+        held.splice(0).forEach(done => done());
+      });
+      clock += 40;
+      return;
+    }
+    if (jumped && released && clock > 140) {
+      clock += 105;
+      return;
+    }
+    clock += delay;
+  }, undefined, true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
+  assert.equal(highInflight.writes.catchup.policy, 'bounded');
+  assert.equal(highInflight.writes.catchup.yields, highInflight.writes.boundary.responseTurns);
+  assert.equal(highInflight.writes.catchup.yields, 2);
+  assert.equal(highInflight.stop_at.reason, 'late');
+
+  let tailClock = 0;
+  let tailJumped = false;
+  let tailSpins = 0;
+  const tailRun = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    if (user === first + 119999) process.nextTick(() => write(true));
+    else write(true);
+    return accepted(user);
+  }, () => tailClock, async delay => {
+    if (!tailJumped && tailClock >= 29989) {
+      tailJumped = true;
+      tailClock = 29995;
+      return;
+    }
+    tailClock += delay;
+  }, async (due, precise, poll, spin) => {
+    assert.ok(precise);
+    if (spin) tailSpins++;
+    tailClock = due;
+  }, true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
+  assert.equal(tailRun.stop, '');
+  assert.equal(tailRun.samples.length, 120000);
+  assert.equal(tailRun.writes.catchup.yields, 0);
+  assert.deepEqual(tailRun.writes.catchup.final_flush,
+    { missing: 1, outstanding: 0, before_us: 250, after_us: 250 });
+  assert.equal(tailRun.writes.observed, 120000);
+  assert.equal(tailRun.writes.boundary.responseTurns, 0);
+  assert.ok(tailSpins > 0);
+  assert.equal(tailRun.writes.early + tailRun.writes.past_end, 0);
+
+  let capClock = 0;
+  let releaseCap;
+  const capGate = new Promise(resolve => { releaseCap = resolve; });
+  const inflightStop = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    write(true);
+    if (user === first + 1535) setImmediate(releaseCap);
+    await capGate;
+    return accepted(user);
+  }, () => capClock, async delay => { capClock += delay; }, undefined,
+  true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
+  assert.equal(inflightStop.stop, 'inflight');
+  assert.equal(inflightStop.peak, 1536);
+  assert.equal(inflightStop.samples.length, 1536);
+  assert.equal(inflightStop.writes.catchup.yields, inflightStop.writes.boundary.responseTurns);
+
+  let endClock = 0;
+  const windowEnd = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    write(true);
+    return accepted(user);
+  }, () => endClock, async delay => { endClock += delay; }, async due => {
+    endClock = due >= 29999.75 ? 30000 : due;
+  }, true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
+  assert.equal(windowEnd.stop, 'scheduler');
+  assert.equal(windowEnd.stop_at.reason, 'window_end');
+  assert.equal(windowEnd.stop_at.remaining, 1);
+  assert.equal(windowEnd.writes.catchup.final_flush, undefined);
+  assert.equal(windowEnd.samples.length, 119999);
+  assert.equal(windowEnd.writes.catchup.yields, windowEnd.writes.boundary.responseTurns);
+  assert.ok(windowEnd.samples.every(sample => sample[1] < 30000));
+});
+
+test('the final write turn cannot move a late write back inside the measured window', async () => {
+  let clock = 0;
+  const result = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    if (user === first + 119999) {
+      process.nextTick(() => {
+        clock = 30000.5;
+        write(true);
+      });
+    } else {
+      write(true);
+    }
+    return accepted(user);
+  }, () => clock, async delay => { clock += delay; }, async due => { clock = due; },
+  true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
+  assert.equal(result.stop, 'scheduler');
+  assert.deepEqual(result.stop_at, { reason: 'late_write', remaining: 0, past_end: 1 });
+  assert.deepEqual(result.writes.catchup.final_flush,
+    { missing: 1, outstanding: 0, before_us: 250, after_us: -500 });
+  assert.equal(result.writes.end_margin_us, -500);
+});
+
+test('bounded catchup rejects unsupported probes and omits pacing evidence at warmup', async () => {
+  for (const [rate, seconds, fixedRate, explore, policy] of [
+    [1000, 30, 1000, false, 'bounded'],
+    [2000, 30, 2000, false, 'bounded'],
+    [3000, 30, 3000, false, 'bounded'],
+    [4500, 30, 4500, false, 'bounded'],
+    [5000, 30, 5000, false, 'bounded'],
+    [4000, 30, null, false, 'bounded'],
+    [4000, 30, 4000, true, 'bounded'],
+    [4000, 30, 4000, false, 'other'],
+    [6000, 30, 6000, true, 'bounded'],
+    [8000, 30, 8000, true, 'bounded'],
+    [10000, 15, null, false, 'bounded'],
+    [10000, 15, 10000, true, 'bounded'],
+  ]) {
+    await assert.rejects(drive(first, rate, seconds, '123', undefined, undefined, undefined, undefined,
+      true, 'tick', () => 64, null, fixedRate, 1.5, explore, 'off', policy), /invalid_catchup/);
+  }
+  let clock = 0;
+  const lowRate = await drive(first, 1000, 15, '123', async (user, path, key, write) => {
+    write(true);
+    return accepted(user);
+  }, () => clock, async delay => { clock += delay; }, async due => { clock = due; },
+  true, 'tick', () => 64, null, 1000, 1.5, false, 'off', 'legacy');
+  assert.equal(lowRate.writes.catchup, undefined);
+});
+
+test('bounded catchup scales max_batch across 6000, 8000 and 10000 while keeping legacy high tiers untouched', async () => {
+  const { preloadedPool } = require('./cloud-claims.cjs');
+  for (const [rate, seconds, expectedBatch] of [[6000, 30, 188], [8000, 30, 250], [10000, 15, 313]]) {
+    let clock = 0;
+    let jumped = false;
+    const bounded = await drive(first, rate, seconds, '123', async (user, path, key, write) => {
+      clock += 0.01;
+      write(true);
+      return accepted(user);
+    }, () => clock, async delay => {
+      if (!jumped && clock > 0) {
+        jumped = true;
+        clock += 40;
+        return;
+      }
+      if (clock >= 50) {
+        clock += 105;
+        return;
+      }
+      clock += delay;
+    }, undefined, true, 'tick', () => 64, null, rate, 1.5, false, 'observe', 'bounded');
+    assert.equal(bounded.writes.catchup.policy, 'bounded');
+    assert.equal(bounded.writes.catchup.max_batch, expectedBatch);
+    assert.equal(bounded.writes.catchup.max_run_ms, 4);
+    assert.equal(bounded.writes.catchup.yields, bounded.writes.boundary.responseTurns);
+    assert.equal(bounded.writes.catchup.yields, 1);
+    assert.ok(bounded.writes.catchup.max_turn_ms >= expectedBatch * 0.01 - 0.05 && bounded.writes.catchup.max_turn_ms < 4);
+    assert.equal(bounded.stop_at.reason, 'late');
+
+    let legacyClock = 0;
+    const legacy = await drive(first, rate, seconds, '123', async (user, path, key, write) => {
+      write(true);
+      return accepted(user);
+    }, () => legacyClock, async () => { legacyClock += 120; }, undefined,
+    true, 'tick', () => 64, null, rate, 1.5, false, 'observe', 'legacy');
+    assert.equal(legacy.writes.catchup, undefined);
+    assert.equal(legacy.stop_at.reason, 'late');
+  }
+
+  let capClock = 0;
+  let capJumped = false;
+  const timeCapped = await drive(first, 10000, 15, '123', async (user, path, key, write) => {
+    capClock += 0.2;
+    write(true);
+    return accepted(user);
+  }, () => capClock, async delay => {
+    if (!capJumped && capClock > 0) {
+      capJumped = true;
+      capClock += 40;
+      return;
+    }
+    if (capClock >= 50) {
+      capClock += 105;
+      return;
+    }
+    capClock += delay;
+  }, undefined, true, 'tick', () => 64, null, 10000, 1.5, false, 'observe', 'bounded');
+  assert.equal(timeCapped.writes.catchup.max_batch, 313);
+  assert.equal(timeCapped.writes.catchup.yields, timeCapped.writes.boundary.responseTurns);
+  assert.ok(timeCapped.writes.catchup.yields >= 4);
+  assert.ok(timeCapped.writes.catchup.max_turn_ms >= 4);
+  assert.equal(timeCapped.stop_at.reason, 'late');
+
+  let inflightClock = 0;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const inflightStop = await drive(first, 10000, 15, '123', async (user, path, key, write) => {
+    write(true);
+    if (user === first + 1535) setImmediate(release);
+    await gate;
+    return accepted(user);
+  }, () => inflightClock, async delay => { inflightClock += delay; }, undefined,
+  true, 'tick', () => 64, null, 10000, 1.5, false, 'observe', 'bounded');
+  assert.equal(inflightStop.stop, 'inflight');
+  assert.equal(inflightStop.peak, 1536);
+  assert.equal(inflightStop.samples.length, 1536);
+  assert.equal(inflightStop.writes.catchup.max_batch, 313);
+
+  let tailClock = 0;
+  const tailRun = await drive(first, 10000, 15, '123', async (user, path, key, write) => {
+    if (user === first + 149999) process.nextTick(() => write(true));
+    else write(true);
+    return accepted(user);
+  }, () => tailClock, async delay => { tailClock += delay; }, async due => { tailClock = due; },
+  true, 'tick', () => 64, null, 10000, 1.5, false, 'observe', 'bounded');
+  assert.equal(tailRun.stop, '');
+  assert.equal(tailRun.samples.length, 150000);
+  assert.equal(tailRun.writes.observed, 150000);
+  assert.equal(tailRun.writes.catchup.max_batch, 313);
+  assert.equal(tailRun.writes.catchup.final_flush.missing, 1);
+  assert.equal(tailRun.writes.catchup.final_flush.outstanding, 0);
+  assert.ok(tailRun.writes.catchup.final_flush.before_us >= tailRun.writes.catchup.final_flush.after_us
+    && tailRun.writes.catchup.final_flush.after_us >= 0);
+  assert.equal(tailRun.writes.early + tailRun.writes.past_end, 0);
+
+  let lateClock = 0;
+  const lateWrite = await drive(first, 10000, 15, '123', async (user, path, key, write) => {
+    if (user === first + 149999) {
+      process.nextTick(() => {
+        lateClock = 15000.5;
+        write(true);
+      });
+    } else {
+      write(true);
+    }
+    return accepted(user);
+  }, () => lateClock, async delay => { lateClock += delay; }, async due => { lateClock = due; },
+  true, 'tick', () => 64, null, 10000, 1.5, false, 'observe', 'bounded');
+  assert.equal(lateWrite.stop, 'scheduler');
+  assert.deepEqual(lateWrite.stop_at, { reason: 'late_write', remaining: 0, past_end: 1 });
+  assert.equal(lateWrite.writes.end_margin_us, -500);
+  assert.equal(lateWrite.writes.catchup.final_flush.after_us, -500);
+
+  await assert.rejects(preloadedPool(1536, {
+    GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true',
+    CHECKOUT_SCALE: 'true', CHECKOUT_SECOND_STACK: 'false', CHECKOUT_GATEWAY_PORT: '23180',
+    WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_KAFKA_PAIR: 'true',
+    WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000', WALLET_INTAKE_ONLY: 'true',
+    WALLET_ARM: 'redis', WALLET_PRECONNECT: '1536', WALLET_LADDER: 'bounded',
+  }, 23181), /unexpected_pool_host/);
+});
+
+test('flush catchup is restricted to strict 30s 2000 and 3000 probes and records only boundary final_flush', async () => {
+  for (const [rate, seconds, fixedRate, available, explore] of [
+    [1000, 30, 1000, () => 64, false],
+    [4000, 30, 4000, () => 64, false],
+    [6000, 30, 6000, () => 64, false],
+    [2000, 15, 2000, () => 64, false],
+    [2000, 60, 2000, () => 64, false],
+    [3000, 15, 3000, () => 64, false],
+    [3000, 60, 3000, () => 64, false],
+    [2000, 30, null, () => 64, false],
+    [3000, 30, 3000, null, false],
+    [2000, 30, 2000, () => 64, true],
+  ]) {
+    await assert.rejects(drive(first, rate, seconds, '123', undefined, undefined, undefined, undefined,
+      true, 'tick', available, null, fixedRate, 1.5, explore, 'off', 'flush'), /invalid_catchup/);
+  }
+
+  for (const [rate, expectedMargin] of [[2000, 500], [3000, 333]]) {
+    const lastBuyer = first + rate * 30 - 1;
+    let okClock = 0;
+    const onTime = await drive(first, rate, 30, '123', async (user, path, key, write) => {
+      if (user === lastBuyer) process.nextTick(() => write(true));
+      else write(true);
+      return accepted(user);
+    }, () => okClock, async delay => { okClock += delay; }, async due => { okClock = due; },
+    true, 'tick', () => 64, null, rate, 1.5, false, 'off', 'flush');
+    assert.equal(onTime.stop, '');
+    assert.equal(onTime.samples.length, rate * 30);
+    assert.equal(onTime.writes.observed, rate * 30);
+    assert.equal(onTime.writes.early + onTime.writes.past_end, 0);
+    assert.equal(onTime.writes.catchup, undefined);
+    assert.deepEqual(onTime.writes.boundary.final_flush,
+      { missing: 1, outstanding: 0, before_us: expectedMargin, after_us: expectedMargin });
+
+    let lateClock = 0;
+    const lateWrite = await drive(first, rate, 30, '123', async (user, path, key, write) => {
+      if (user === lastBuyer) {
+        process.nextTick(() => {
+          lateClock = 30000.5;
+          write(true);
+        });
+      } else {
+        write(true);
+      }
+      return accepted(user);
+    }, () => lateClock, async delay => { lateClock += delay; }, async due => { lateClock = due; },
+    true, 'tick', () => 64, null, rate, 1.5, false, 'off', 'flush');
+    assert.equal(lateWrite.stop, 'scheduler');
+    assert.deepEqual(lateWrite.stop_at, { reason: 'late_write', remaining: 0, past_end: 1 });
+    assert.equal(lateWrite.writes.catchup, undefined);
+    assert.equal(lateWrite.writes.end_margin_us, -500);
+    assert.deepEqual(lateWrite.writes.boundary.final_flush,
+      { missing: 1, outstanding: 0, before_us: expectedMargin, after_us: -500 });
+  }
+
+  let clock = 0;
+  let jumped = false;
+  const legacyYields = await drive(first, 2000, 30, '123', async (user, path, key, write) => {
+    clock += 0.01;
+    write(true);
+    return accepted(user);
+  }, () => clock, async delay => {
+    if (!jumped && clock > 0) {
+      jumped = true;
+      clock += 40;
+      return;
+    }
+    if (clock >= 50) {
+      clock += 105;
+      return;
+    }
+    clock += delay;
+  }, undefined, true, 'tick', () => 64, null, 2000, 1.5, false, 'off', 'flush');
+  assert.equal(legacyYields.writes.catchup, undefined);
+  assert.equal(legacyYields.writes.boundary.final_flush, undefined);
+  assert.ok(legacyYields.writes.boundary.responseTurns >= 4);
+  assert.equal(legacyYields.stop_at.reason, 'late');
+});

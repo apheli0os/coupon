@@ -8,6 +8,9 @@ const directClaim = process.env.CLAIM_DIRECT === 'true' && process.env.GITHUB_AC
   process.env.RUNNER_ENVIRONMENT === 'github-hosted' && process.env.CLAIM_CAPACITY_RUN === 'true';
 const port = directClaim ? gatewayPort + 1 : gatewayPort;
 const target = process.env.CHECKOUT_SCALE === 'true';
+const COST_SUITE = 'component-wallet-cost';
+const CAPACITY_SUITE = 'component-wallet-capacity';
+const COST_CASES = ['plain', 'held', 'live'];
 
 const destinations = new Map([['coupon', 23181], ['seckill', 23182], ['orders', 23183]]);
 
@@ -249,12 +252,20 @@ async function claim(send, template, user, key, trace = null, pause = sleep, gre
   }
 }
 
+function orderRetryDelay(index, seed, fastRecheck, orderEarlier) {
+  if (index === 0 && fastRecheck) return 100 + Math.floor(150 * jitter(seed, 1));
+  const move = orderEarlier ? (index === 0 ? -600 : index === 1 ? 600 : 0) : 0;
+  return Math.min(5000, 1000 * 2 ** index) + move + Math.floor(500 * jitter(seed, index + 1));
+}
+
 async function buy(send, activity, user, key, waitForCreation = false, pause = sleep, trace = null) {
   const path = '/api/seckill/' + activity;
   let receipt = await send('buy', path + '/buy?receiptVersion=2', 'POST', key);
   const order = receipt?.orderId;
   const accepted = receipt?.state === 'KAFKA_DURABLE_ACCEPTED';
   const wait = waitForCreation && accepted;
+  const fastAwaitEnabled = wait && process.env.CHECKOUT_FAST_ORDER_RECHECK === 'true';
+  let fastAwaitRecheck = false;
   const seed = user * 31 + 19;
   for (let i = 0; i < 5 && receipt?.state === 'PENDING_CONFIRMATION'; i++) {
     await trackPause(trace, 'order', 200 * (i + 1), pause);
@@ -268,14 +279,22 @@ async function buy(send, activity, user, key, waitForCreation = false, pause = s
   if (!wait) await trackPause(trace, 'order', 200 + Math.floor(150 * jitter(seed, 0)), pause);
   for (let i = 0; i < 14; i++) {
     if (trace) trace.resultReads++;
-    const query = wait && i === 0 ? '&awaitCreation=true' : '';
+    const awaitResult = (wait && i === 0) || (fastAwaitRecheck && i === 1);
+    const localRead = (process.env.SUITE === COST_SUITE || process.env.SUITE === CAPACITY_SUITE)
+      && process.env.CHECKOUT_RESULT_READ === 'committed';
+    const query = awaitResult ? '&awaitCreation=true' + (localRead ? '&resultVersion=2' : '') : '';
     const value = await send('result', '/api/seckill/result?activityId=' + activity + '&orderId=' + order + query);
     if (value?.releaseReason || (value?.receiptOrderId != null && value.receiptOrderId !== order)
         || (value?.orderId != null && value.orderId !== order)) throw new Error('order_identity');
     if (value?.orderId === order) return receipt;
-    if (i === 0 && trace?.quick && accepted && emptyOrderResponse(value)) trace.orderEarlier = true;
-    const move = trace?.orderEarlier ? (i === 0 ? -600 : i === 1 ? 600 : 0) : 0;
-    if (i < 13) await trackPause(trace, 'order', Math.min(5000, 1000 * 2 ** i) + move + Math.floor(500 * jitter(seed, i + 1)), pause);
+    const emptyPending = i === 0 && accepted && emptyOrderResponse(value);
+    if (fastAwaitEnabled && emptyPending) {
+      fastAwaitRecheck = true;
+      if (trace) trace.orderEarlier = true;
+    } else if (!fastAwaitEnabled && trace?.quick && emptyPending) {
+      trace.orderEarlier = true;
+    }
+    if (i < 13) await trackPause(trace, 'order', orderRetryDelay(i, seed, fastAwaitRecheck, !fastAwaitRecheck && trace?.orderEarlier), pause);
   }
   throw new Error('order_incomplete');
 }
@@ -312,7 +331,14 @@ function checkPageOrder(value, order, buyer, statuses, coupon) {
   if (!value || value.orderId !== order || value.userId !== String(buyer) || !statuses.includes(value.status)) {
     throw new Error('wrong_page_order');
   }
-  if (coupon && (value.couponId !== coupon || Number(value.payAmount) !== 0.9)) throw new Error('wrong_page_price');
+  if (coupon === null) {
+    if (value.couponId != null || value.payAmount == null || Number(value.payAmount) !== 1
+        || (value.discountAmount != null && Number(value.discountAmount) !== 0)) throw new Error('wrong_page_price');
+  } else if (coupon !== undefined) {
+    if (!id(coupon) || value.couponId !== coupon || value.payAmount == null || Number(value.payAmount) !== 0.9) {
+      throw new Error('wrong_page_price');
+    }
+  }
 }
 
 async function pageList(send, label, order, buyer, statuses) {
@@ -362,13 +388,14 @@ async function readPageDetail(send, order, coupon, config, pending) {
     if (current.status !== 1) throw new Error('pending_page');
   }
   const read = async () => {
+    const expectedAmount = coupon === null ? 1 : 0.9;
     if (config.combined && current === detail && pending && current.payment != null) {
-      assertPaidLedger(current.payment, order);
+      assertPaidLedger(current.payment, order, expectedAmount);
       config.embedded = true;
       return;
     }
     const ledger = await send('payment_lookup', path + '/payment');
-    assertPaidLedger(ledger, order);
+    assertPaidLedger(ledger, order, expectedAmount);
   };
   if (current === detail) await read();
   else await readTogether(pageList(send, 'settled_list', order, config.buyer, [1]), read());
@@ -376,8 +403,12 @@ async function readPageDetail(send, order, coupon, config, pending) {
 
 async function payBound(send, order, coupon, captured, wait = process.env.CHECKOUT_AWAIT_POSTING === 'true', page = null) {
   const path = '/api/orders/' + order;
-  const result = await send('pay', path + '/pay-confirmed?receiptVersion=2', 'POST', null,
-    { expectedPayAmount: '0.90', expectedCouponId: coupon });
+  const plain = coupon === null;
+  if (!plain && !id(coupon)) throw new Error('payment_coupon_identity');
+  const expectedAmount = plain ? 1 : 0.9;
+  const body = plain ? { expectedPayAmount: '1.00', expectedCouponId: 'NONE' }
+    : { expectedPayAmount: '0.90', expectedCouponId: coupon };
+  const result = await send('pay', path + '/pay-confirmed?receiptVersion=2', 'POST', null, body);
   if (result?.orderId !== order || result.paymentStatus !== 'CAPTURED'
       || !['PAID', 'PENDING'].includes(result.merchantStatus)) throw new Error('capture_identity');
   captured();
@@ -391,27 +422,36 @@ async function payBound(send, order, coupon, captured, wait = process.env.CHECKO
     if (!observe) await sleep(delay);
     const ledger = await send('payment_lookup', path + '/payment' + (observe ? '?awaitPosting=true' : ''));
     if (ledger == null) continue;
-    assertPaidLedger(ledger, order);
+    assertPaidLedger(ledger, order, expectedAmount);
     if (performance.now() < deadline) return;
   }
   throw new Error('posting_timeout');
 }
 
-function assertPaidLedger(ledger, order) {
+function assertPaidLedger(ledger, order, expectedAmount = 0.9) {
   if (!ledger || ledger.orderId !== order || ledger.state !== 'PAID' || ledger.reason !== 'SETTLED' || !ledger.paidAt
-      || ledger.refundedAt != null || Number(ledger.capturedAmount) !== 0.9 || ledger.refundedAmount == null
-      || Number(ledger.refundedAmount) !== 0) throw new Error('ledger');
+      || ledger.refundedAt != null || ledger.capturedAmount == null || Number(ledger.capturedAmount) !== expectedAmount
+      || ledger.refundedAmount == null || Number(ledger.refundedAmount) !== 0) throw new Error('ledger');
 }
 
-async function recoverPayments(first, rows, read) {
+async function recoverPayments(first, rows, read, costCase = null) {
+  if (costCase !== null && !COST_CASES.includes(costCase)) throw new Error('invalid_cost_case');
+  const plain = costCase === 'plain';
   const users = new Set();
   const orders = new Set();
+  const coupons = new Set();
   if (!Array.isArray(rows) || rows.length < 1 || rows.length > inflightLimit) throw new Error('recovery_size');
   for (const row of rows) {
     if (!Array.isArray(row) || row.length !== 3) throw new Error('recovery_identity');
     const [user, order, coupon] = row;
     if (!Number.isInteger(user) || user < first || user >= first + (target ? 1000000 : 100000)
-        || !id(order) || !id(coupon) || users.has(user) || orders.has(order)) throw new Error('recovery_identity');
+        || !id(order) || users.has(user) || orders.has(order)) throw new Error('recovery_identity');
+    if (plain) {
+      if (coupon !== '0') throw new Error('recovery_identity');
+    } else {
+      if (!id(coupon) || coupons.has(coupon)) throw new Error('recovery_identity');
+      coupons.add(coupon);
+    }
     users.add(user);
     orders.add(order);
   }
@@ -422,8 +462,8 @@ async function recoverPayments(first, rows, read) {
       const [user, order, coupon] = rows[next++];
       const path = '/api/orders/' + order;
       const detail = await read(user, path);
-      checkPageOrder(detail, order, user, [1], coupon);
-      assertPaidLedger(await read(user, path + '/payment'), order);
+      checkPageOrder(detail, order, user, [1], plain ? null : coupon);
+      assertPaidLedger(await read(user, path + '/payment'), order, plain ? 1 : 0.9);
       confirmed++;
     }
   }
@@ -431,8 +471,8 @@ async function recoverPayments(first, rows, read) {
   return { confirmed, reads: confirmed * 2 };
 }
 
-async function readDuringWithdrawal(order, read, now, delay, ready) {
-  assertPaidLedger(await read(), order);
+async function readDuringWithdrawal(order, read, now, delay, ready, expectedAmount = 0.9) {
+  assertPaidLedger(await read(), order, expectedAmount);
   const start = now();
   ready();
   let last = start;
@@ -443,7 +483,7 @@ async function readDuringWithdrawal(order, read, now, delay, ready) {
   while (now() - start < 30000) {
     await delay(250);
     try {
-      assertPaidLedger(await read(), order);
+      assertPaidLedger(await read(), order, expectedAmount);
       const elapsed = now();
       maxGap = Math.max(maxGap, elapsed - last);
       last = elapsed;
@@ -670,13 +710,103 @@ function countResultFailure(result, label, code) {
   }
 }
 
-async function drive(first, rate, seconds, ids, prepared = null) {
+async function closeTemplate(first, template, sendRequest = request, makeCredential = credential) {
+  await sendRequest(makeCredential(first - 1, 'ADMIN'), '/api/coupon/templates/' + template + '/terminate', 'POST');
+}
+
+function validateCostCohort(cohort, first, count, costCase) {
+  if (!COST_CASES.includes(costCase)) throw new Error('invalid_cost_case');
+  if (!cohort || typeof cohort !== 'object' || Array.isArray(cohort)
+      || !id(cohort.template) || !id(cohort.activity)
+      || !cohort.coupons || typeof cohort.coupons !== 'object' || Array.isArray(cohort.coupons)) {
+    throw new Error('invalid_cost_cohort');
+  }
+  const entries = Object.entries(cohort.coupons);
+  if (costCase !== 'held') {
+    if (entries.length !== 0) throw new Error('invalid_cost_cohort');
+    return { template: cohort.template, activity: cohort.activity, coupons: {} };
+  }
+  if (entries.length !== count) throw new Error('invalid_cost_cohort');
+  const seen = new Set();
+  const coupons = Object.create(null);
+  for (let i = 0; i < count; i++) {
+    const key = String(first + i);
+    if (!Object.prototype.hasOwnProperty.call(cohort.coupons, key)) throw new Error('invalid_cost_cohort');
+    const coupon = cohort.coupons[key];
+    if (!id(coupon) || seen.has(coupon)) throw new Error('invalid_cost_cohort');
+    seen.add(coupon);
+    coupons[key] = coupon;
+  }
+  return { template: cohort.template, activity: cohort.activity, coupons };
+}
+
+async function setupCostCohort(first, total, seconds, costCase, deps = {}) {
+  if (!COST_CASES.includes(costCase)) throw new Error('invalid_cost_case');
+  if (!Number.isInteger(first) || !Number.isInteger(total) || total < 1 || total > 400
+      || !Number.isInteger(seconds) || seconds < 1) {
+    throw new Error('invalid_cost_scope');
+  }
+  const createSetup = deps.setup ?? setup;
+  const sendRequest = deps.request ?? request;
+  const makeCredential = deps.credential ?? credential;
+  const claimCoupon = deps.claim ?? claim;
+  const pause = deps.pause ?? sleep;
+  const close = deps.closeTemplate ?? ((buyerFirst, tpl) => closeTemplate(buyerFirst, tpl, sendRequest, makeCredential));
+  const { template } = await createSetup(first, total, seconds, true, false, true);
+  if (!id(template)) throw new Error('invalid_resource');
+  try {
+    const coupons = {};
+    if (costCase === 'held') {
+      const seenCoupons = new Set();
+      const concurrency = Math.min(total, 8);
+      let next = 0;
+      let failed = null;
+      async function worker() {
+        while (!failed && next < total) {
+          const user = first + next++;
+          const key = 'checkout-' + template + '-' + user;
+          const token = makeCredential(user);
+          const send = async (label, ...args) => {
+            try { return await sendRequest(token, ...args); }
+            catch (e) { throw new Error('cost_setup_' + label + '_' + e.message); }
+          };
+          try {
+            const coupon = await claimCoupon(send, template, user, key, null, pause);
+            if (!id(coupon) || seenCoupons.has(coupon)) throw new Error('cost_setup_coupon_identity');
+            seenCoupons.add(coupon);
+            coupons[String(user)] = coupon;
+          } catch (err) {
+            failed ??= err;
+            return;
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: concurrency }, worker));
+      if (failed) throw failed;
+      if (Object.keys(coupons).length !== total) throw new Error('cost_setup_coupons_incomplete');
+    }
+    const { activity } = await createSetup(first, total, seconds, false, true, false);
+    if (!id(activity)) throw new Error('invalid_resource');
+    return { template, activity, coupons };
+  } catch (error) {
+    try { await close(first, template); } catch {}
+    throw error;
+  }
+}
+
+async function drive(first, rate, seconds, ids, prepared = null, cost = null) {
   const percent = Number(process.env.CHECKOUT_CAPTURE_PERCENT ?? '0');
   const groups = Object.fromEntries(['guarded', 'locked'].map(strategy =>
     [strategy, { launched: 0, posted: 0, captured: 0, requests: [] }]));
   if (prepared) validateCohort(prepared, first, rate * seconds);
+  const costCase = cost ? cost.case : null;
+  if (cost) {
+    if (!COST_CASES.includes(costCase) || prepared) throw new Error('invalid_cost_scope');
+    validateCostCohort({ template: ids.template, activity: ids.activity, coupons: cost.coupons }, first, rate * seconds, costCase);
+  }
   const result = { ...ids, first, rate, seconds, planned: rate * seconds, launched: 0, late: 0, dropped: 0, peak: 0,
     captured: 0, paid: 0, client_result_503: 0, requests: {}, failures: {}, stages: {} };
+  if (costCase) result.cost_case = costCase;
   const orders = new Set();
   const coupons = new Set();
   const active = new Set();
@@ -687,12 +817,15 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   if (creation && prepared) throw new Error('invalid_creation_setup');
   const delivery = deliveryPlan(process.env, target, percent);
   const couponTrial = delivery === 'coupon';
-  const walletTrade = process.env.SUITE === 'component-wallet-trade' && process.env.CHECKOUT_REDIS_ISSUANCE === 'true';
+  const walletTrade = (process.env.SUITE === 'component-wallet-trade' || process.env.SUITE === CAPACITY_SUITE)
+    && process.env.CHECKOUT_REDIS_ISSUANCE === 'true';
   const traceReady = process.env.CHECKOUT_TRACK_READY === 'true';
   const pacing = process.env.CHECKOUT_RETRY_PACING;
   const firstSignal = process.env.CHECKOUT_FIRST_SIGNAL === 'true';
   if (process.env.CHECKOUT_PRIORITY_TRIAL === 'true') {
     if (pacing !== 'control' || firstSignal || !traceReady) throw new Error('invalid_priority_trial');
+  }
+  if (process.env.CHECKOUT_PRIORITY_TRIAL === 'true' || (walletTrade && process.env.SUITE === CAPACITY_SUITE)) {
     result.intake_decisions = { both: 0, claim_only: 0, buy_only: 0, neither: 0 };
   }
   if (firstSignal && (!pacing || creation || !traceReady)) throw new Error('invalid_initial_signal');
@@ -729,6 +862,10 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   if (green && (process.env.CHECKOUT_ROUTE !== 'direct' || prepared ||
       pathPort('/api/coupon/claim/1/expedite', process.env, port) !== 23181)) throw new Error('green_scope');
   const greenNotify = green && process.env.CHECKOUT_GREEN_NOTIFY === 'true';
+  if (cost && (creation || delivery !== 'off' || pageRuns || green || traceReady || pacing || firstSignal
+      || process.env.CHECKOUT_PRIORITY_TRIAL === 'true')) {
+    throw new Error('invalid_cost_scope');
+  }
   const timeline = createTimeline(seconds);
   const epochStart = Date.now();
   async function journey(user) {
@@ -796,8 +933,8 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         (samples[label] ??= []).push(elapsed);
         if (t.trace && (label === 'buy' || label === 'admission' || label === 'result')) t.trace.orderHttp += elapsed;
         if (t.trace && (label === 'claim' || label === 'receipt')) t.trace.couponHttp += elapsed;
-        if ((arm || traceReady || walletTrade) && label === 'result') t.orderVisible = performance.now() - started;
-        if ((enrollment || walletTrade) && (label === 'claim' || label === 'receipt')) t.couponVisible = performance.now() - started;
+        if ((arm || traceReady || walletTrade || costCase !== null) && label === 'result') t.orderVisible = performance.now() - started;
+        if ((enrollment || walletTrade || costCase === 'live') && (label === 'claim' || label === 'receipt')) t.couponVisible = performance.now() - started;
         if (label === 'pay') group.requests.push(elapsed);
         if (label === 'payment_lookup') {
           t.postingRead += elapsed;
@@ -809,24 +946,41 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     };
     let paid = false;
     try {
-      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, walletTrade || greenNotify || firstSignal || delivery === 'combined' || creationMode === 'signal', t.trace, selected);
+      const waitOrder = walletTrade || costCase !== null || greenNotify || firstSignal || delivery === 'combined' || creationMode === 'signal';
+      let row;
+      if (prepared) {
+        row = prepared[user - first];
+      } else if (costCase === 'plain') {
+        const orderReceipt = await buy(send, ids.activity, user, key, waitOrder, sleep, t.trace);
+        row = [user, orderReceipt.orderId, '0', orderReceipt.partition, String(orderReceipt.offset), orderReceipt.allocationToken];
+      } else if (costCase === 'held') {
+        const preclaimed = cost.coupons[String(user)];
+        if (!id(preclaimed)) throw new Error('held_coupon_missing');
+        const orderReceipt = await buy(send, ids.activity, user, key, waitOrder, sleep, t.trace);
+        row = [user, orderReceipt.orderId, preclaimed, orderReceipt.partition, String(orderReceipt.offset), orderReceipt.allocationToken];
+      } else {
+        row = await enroll(send, ids, user, key, waitOrder, t.trace, selected);
+      }
       const [, orderId, coupon] = row;
-      if (coupons.has(coupon)) throw new Error('duplicate_coupon');
+      const plain = costCase === 'plain';
+      if (plain ? coupon !== '0' : coupons.has(coupon)) throw new Error('duplicate_coupon');
       if (orders.has(orderId)) throw new Error('duplicate_order');
-      coupons.add(coupon);
+      if (!plain) coupons.add(coupon);
       orders.add(orderId);
       if (!prepared) {
         if (page) await openPage(send, orderId, user);
         t.ready = performance.now() - started;
         (samples.ready ??= []).push(t.ready);
         if (green) (samples[greenArm + '_ready'] ??= []).push(t.ready);
-        await bind(send, orderId, coupon, observedOrder);
+        if (!plain) {
+          await bind(send, orderId, coupon, observedOrder);
+        }
         observedOrder = undefined;
         if (page) await pageList(send, 'bind_list', orderId, user, [0]);
       }
       let captureTime;
       paymentAttempt = [user, orderId, coupon];
-      await payBound(send, orderId, coupon, () => {
+      await payBound(send, orderId, plain ? null : coupon, () => {
         paymentAttempt.push('CAPTURED');
         captureTime = performance.now();
         if (green) {
@@ -896,7 +1050,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   result.clock_ms = [epochStart, epochStart + Math.ceil(result.per_second.window_seconds * 1000)];
   result.latency_ms = Object.fromEntries(Object.entries(samples).map(([k, v]) => [k, distribution(v)]));
   result.journey_ms = stageShares(successful);
-  if (traceReady || walletTrade) result.parallel_ready = readinessSplit(successful);
+  if (traceReady || walletTrade || costCase === 'live') result.parallel_ready = readinessSplit(successful);
   if (pacing) result.retry_times = retrySummary(successful, pacing === 'earlier');
   result.capture_groups = captureGroups(groups);
   if (trials) result.posting_groups = postingSummary(trials);
@@ -923,21 +1077,53 @@ function validPlan(first, rate, seconds, large, step) {
     && Number.isInteger(rate) && rate >= 1 && rate <= cap
     && [1, 4, 20, 30, 60].includes(seconds) && rate * seconds < stride
     && ((step === 'recover' && rate === 1 && seconds === 1)
-      || (large ? step === 'journey' : ['journey', 'prepare', 'bound-payment'].includes(step)
+      || (large ? step === 'journey' : ['journey', 'prepare', 'bound-payment', 'cost-setup'].includes(step)
         || (step === 'observe' && rate === 1 && seconds === 1)));
+}
+
+function costCaseForRun(env, step, rate, seconds) {
+  const costSuite = env.SUITE === COST_SUITE;
+  const value = env.CHECKOUT_COST_CASE;
+  if (!costSuite) {
+    if ((value !== undefined && value !== '') || step === 'cost-setup') throw new Error('invalid_cost_scope');
+    return null;
+  }
+  if (!COST_CASES.includes(value)) throw new Error('invalid_cost_case');
+  if (env.CHECKOUT_REDIS_ISSUANCE !== 'true' || env.GITHUB_ACTIONS !== 'true' || env.RUNNER_OS !== 'Linux'
+      || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.GITHUB_EVENT_NAME !== 'workflow_dispatch'
+      || env.CHECKOUT_GATEWAY_PORT !== '23180' || env.CHECKOUT_SECOND_STACK !== 'false'
+      || env.CHECKOUT_SCALE !== 'false' || env.CHECKOUT_ROUTE !== undefined || env.CLAIM_DIRECT === 'true') {
+    throw new Error('invalid_cost_scope');
+  }
+  const single = rate === 1 && seconds === 1;
+  if (single && (step === 'recover' || step === 'observe')) return value;
+  const allowed = single || (rate === 5 && seconds === 4) || (seconds === 20 && [10, 20].includes(rate));
+  if (!['cost-setup', 'journey'].includes(step) || !allowed) throw new Error('invalid_cost_scope');
+  return value;
 }
 
 function redisIssuanceForSmoke(env, step, rate, seconds) {
   if (env.CHECKOUT_REDIS_ISSUANCE !== 'true') return false;
   if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_OS !== 'Linux' || env.RUNNER_ENVIRONMENT !== 'github-hosted'
-      || env.GITHUB_EVENT_NAME !== 'workflow_dispatch' || !['component-wallet-checkout', 'component-wallet-trade'].includes(env.SUITE)
+      || env.GITHUB_EVENT_NAME !== 'workflow_dispatch'
+      || !['component-wallet-checkout', 'component-wallet-trade', COST_SUITE, CAPACITY_SUITE].includes(env.SUITE)
       || env.CHECKOUT_GATEWAY_PORT !== '23180' || env.CHECKOUT_SECOND_STACK !== 'false'
       || env.CHECKOUT_SCALE !== 'false' || env.CHECKOUT_ROUTE !== undefined || env.CLAIM_DIRECT === 'true') {
     throw new Error('invalid_redis_issuance_scope');
   }
   const single = rate === 1 && seconds === 1;
   if (single && (step === 'recover' || step === 'observe')) return false;
-  const trade = env.SUITE === 'component-wallet-trade';
+  if (env.SUITE === COST_SUITE) {
+    const allowed = (rate === 5 && seconds === 4) || (seconds === 20 && [10, 20].includes(rate));
+    if (!['cost-setup', 'journey'].includes(step) || !(single || allowed)) {
+      throw new Error('invalid_redis_issuance_scope');
+    }
+    return true;
+  }
+  if (env.SUITE === CAPACITY_SUITE && env.CHECKOUT_RESULT_READ !== 'committed') {
+    throw new Error('invalid_redis_issuance_scope');
+  }
+  const trade = env.SUITE === 'component-wallet-trade' || env.SUITE === CAPACITY_SUITE;
   const allowed = trade ? (seconds === 20 && rate === 5) || (seconds === 30 && [10, 20, 40, 80, 160, 320].includes(rate))
     : seconds === 20 && [5, 10].includes(rate);
   if (step !== 'journey' || !(single || allowed)) {
@@ -951,10 +1137,16 @@ async function main() {
   const step = process.argv[5] || 'journey';
   if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.JWT_SECRET || Number(process.env.CHECKOUT_GATEWAY_PORT) !== gatewayPort
       || !validPlan(first, rate, seconds, target, step)) throw new Error('limits');
+  const costCase = costCaseForRun(process.env, step, rate, seconds);
   const redisIssuance = redisIssuanceForSmoke(process.env, step, rate, seconds);
+  if (step === 'cost-setup') {
+    const cohort = await setupCostCohort(first, rate * seconds, seconds, costCase);
+    process.stdout.write(JSON.stringify(cohort));
+    return;
+  }
   if (step === 'recover') {
     const rows = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
-    const result = await recoverPayments(first, rows, (user, path) => request(credential(user), path));
+    const result = await recoverPayments(first, rows, (user, path) => request(credential(user), path), costCase);
     process.stdout.write(JSON.stringify(result));
     return;
   }
@@ -963,7 +1155,7 @@ async function main() {
     if (row[0] !== first || !id(row[1])) throw new Error('probe_identity');
     const token = credential(first);
     const result = await readDuringWithdrawal(row[1], () => request(token, '/api/orders/' + row[1] + '/payment'),
-      () => performance.now(), sleep, () => process.stdout.write('ready\n'));
+      () => performance.now(), sleep, () => process.stdout.write('ready\n'), costCase === 'plain' ? 1 : 0.9);
     process.stdout.write(JSON.stringify(result));
     return;
   }
@@ -974,13 +1166,15 @@ async function main() {
   if (!['journey', 'bound-payment'].includes(step)) throw new Error('workload');
   const cohort = step === 'bound-payment' ? JSON.parse(require('node:fs').readFileSync(0, 'utf8')) : null;
   if (step === 'bound-payment' && !Array.isArray(cohort?.rows)) throw new Error('missing_orders');
+  const costCohort = costCase ? validateCostCohort(JSON.parse(require('node:fs').readFileSync(0, 'utf8')), first, rate * seconds, costCase) : null;
   const ids = cohort ? { template: cohort.template, activity: cohort.activity }
+    : costCohort ? { template: costCohort.template, activity: costCohort.activity }
     : await setup(first, rate * seconds, seconds, false, false, redisIssuance);
   if (!id(ids.template) || !id(ids.activity)) throw new Error('cohort');
-  const result = await drive(first, rate, seconds, ids, cohort?.rows ?? null);
+  const result = await drive(first, rate, seconds, ids, cohort?.rows ?? null, costCohort ? { case: costCase, coupons: costCohort.coupons } : null);
   result.template_closed = false;
   try {
-    await request(credential(first - 1, 'ADMIN'), '/api/coupon/templates/' + ids.template + '/terminate', 'POST');
+    await closeTemplate(first, ids.template);
     result.template_closed = true;
   } catch { result.failures.template_close = 1; }
   process.stdout.write(JSON.stringify(result));
@@ -1001,4 +1195,4 @@ function idleSockets(required = Infinity) {
   return idle;
 }
 
-module.exports = { enroll, greenSelection, recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, redisIssuanceForSmoke, readDuringWithdrawal };
+module.exports = { enroll, drive, closeTemplate, costCaseForRun, validateCostCohort, setupCostCohort, assertPaidLedger, checkPageOrder, greenSelection, recordIntakeDecision, failedResponse, emptyOrderResponse, orderRetryDelay, retrySummary, retryTrace, quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, redisIssuanceForSmoke, readDuringWithdrawal };

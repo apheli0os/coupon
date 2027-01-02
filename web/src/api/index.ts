@@ -228,7 +228,10 @@ export const seckillResult = (
   activityId: string, orderId?: string, signal?: AbortSignal, purchaseSession?: PurchaseSession, awaitCreation = false,
 ) => request<SeckillResult>({
   url: '/api/seckill/result', method: 'get',
-  params: awaitCreation && orderId ? { activityId, orderId, awaitCreation: true } : { activityId, orderId },
+  params: awaitCreation && orderId ? {
+    activityId, orderId, awaitCreation: true,
+    ...(import.meta.env.VITE_SECKILL_COMMITTED_RESULT === 'true' ? { resultVersion: 2 } : {}),
+  } : { activityId, orderId },
   signal, purchaseSession, suppressErrorToast: true, timeout: 5000,
 }).then(result => rememberPrice(result, orderId, purchaseSession))
 export async function seckillReceipt(activityId: string, requestId: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) {

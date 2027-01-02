@@ -61,6 +61,34 @@ class KafkaConfigTest {
                 });
     }
 
+    @Test
+    void durableCancelFactoryRespectsOptionalConcurrencyOverrideAndRejectsNegativeValues() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(KafkaAutoConfiguration.class))
+                .withUserConfiguration(KafkaConfig.class)
+                .withBean(KafkaDurableProperties.class, () -> new KafkaDurableProperties(
+                        CommonConstant.MQ_TOPIC_KAFKA_DURABLE_ORDER,
+                        CommonConstant.MQ_TOPIC_KAFKA_DURABLE_CANCEL,
+                        3, 2, java.time.Duration.ofSeconds(3),
+                        java.time.Duration.ofSeconds(2), java.time.Duration.ofSeconds(10), true))
+                .withPropertyValues(
+                        "spring.kafka.admin.auto-create=false",
+                        "spring.kafka.listener.concurrency=4",
+                        "mall.seckill.admission.mode=redis-kafka-durable",
+                        "mall.seckill.kafka.cancel-concurrency=1")
+                .run(context -> {
+                    assertNull(context.getStartupFailure());
+                    var factory = (org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory<?, ?>) context
+                            .getBean("kafkaDurableCancelListenerFactory");
+                    var container = (org.springframework.kafka.listener.ConcurrentMessageListenerContainer<?, ?>) factory
+                            .createContainer("cancel-topic");
+                    assertEquals(1, container.getConcurrency());
+                });
+        var config = new KafkaConfig();
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> config.kafkaDurableCancelListenerFactory(mock(), mock(), mock(), -1));
+    }
+
     @Configuration(proxyBeanMethods = false)
     static class Clients {
         @Bean

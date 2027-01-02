@@ -14,8 +14,27 @@ public final class KafkaDurableCredential {
 
     public static final String PROTOCOL_V1 = "redis-kafka-durable-v1";
     private static final String HMAC_ALGORITHM = "HmacSHA256";
+    private static final ThreadLocal<CachedMac> CACHED_MAC = new ThreadLocal<>();
+
+    private record CachedMac(String secret, Mac mac) {
+    }
 
     private KafkaDurableCredential() {
+    }
+
+    private static Mac hmacFor(String secret) {
+        CachedMac cached = CACHED_MAC.get();
+        if (cached != null && cached.secret().equals(secret)) {
+            return cached.mac();
+        }
+        try {
+            Mac mac = Mac.getInstance(HMAC_ALGORITHM);
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), HMAC_ALGORITHM));
+            CACHED_MAC.set(new CachedMac(secret, mac));
+            return mac;
+        } catch (GeneralSecurityException failure) {
+            throw new IllegalStateException("Unable to sign kafka durable credential", failure);
+        }
     }
 
     public static String sign(
@@ -35,14 +54,8 @@ public final class KafkaDurableCredential {
         }
         String canonical = PROTOCOL_V1 + "|" + activityId + "|" + epoch + "|" + slot + "|" + version
                 + "|" + orderId + "|" + userId + "|" + requestKey;
-        try {
-            Mac mac = Mac.getInstance(HMAC_ALGORITHM);
-            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), HMAC_ALGORITHM));
-            byte[] digest = mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(digest);
-        } catch (GeneralSecurityException failure) {
-            throw new IllegalStateException("Unable to sign kafka durable credential", failure);
-        }
+        byte[] digest = hmacFor(secret).doFinal(canonical.getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(digest);
     }
 
     public static boolean verify(String secret, SeckillOrderMessage message, int maxStock) {

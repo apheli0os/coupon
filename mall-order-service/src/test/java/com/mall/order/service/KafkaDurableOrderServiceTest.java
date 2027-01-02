@@ -1027,4 +1027,115 @@ class KafkaDurableOrderServiceTest {
         assertEquals(600L, ordersById.get("OTHER").getActivityId());
         verify(reservations, never()).complete(anyLong(), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
     }
+
+    @Test
+    void leanAllocationCheckUsesLeanProbeDirectSingleInsertAndPreservesReplayAndConflictReasons() {
+        service.configureCombinedCheck(new MockEnvironment()
+                .withProperty("mall.order.kafka-durable.lean-allocation-check", "true"));
+        assertEquals(1.0, registry.get("mall.order.kafka_durable.lean_allocation_check").gauge().value());
+        when(orderMapper.insertSingleStrict(any(SeckillOrder.class))).thenAnswer(inv -> {
+            SeckillOrder o = inv.getArgument(0);
+            ordersById.put(o.getOrderId(), o);
+            return 1;
+        });
+        when(recordMapper.isNewAllocationLean(anyInt(), anyLong(), anyString(), anyLong(), anyLong())).thenReturn(true);
+        when(reservations.readMeta(500L)).thenReturn(new ActivityMeta("redis-kafka-durable", 1L, 5, "run-1"));
+
+        SeckillOrderMessage winner = signed("ORD-LEAN-1", 101L, "req-lean-1", 1L, 1, 1);
+        when(reservations.findReservation(500L, "ORD-LEAN-1")).thenReturn(new ReservationSnapshot(
+                "ORD-LEAN-1", ReservationState.KAFKA_ACKED, 101L, "req-lean-1", 3, 1L, 1, 1, 1L, 0, 1L, winner));
+
+        assertEquals(Outcome.CREATED, service.consume(winner, 0, 1L));
+        verify(recordMapper, never()).isNewAllocation(anyInt(), anyLong(), anyString(), anyLong(), anyLong(), anyString());
+        verify(orderMapper).insertSingleStrict(any(SeckillOrder.class));
+        verify(orderMapper, never()).insert(any(SeckillOrder.class));
+        assertEquals(1.0, registry.get("mall.order.kafka_durable.lean_allocation_checks").counter().count());
+        assertEquals(1.0, registry.get("mall.order.kafka_durable.direct_single_inserts").counter().count());
+
+        assertEquals(Outcome.IDEMPOTENT_REPLAY, service.consume(winner, 0, 1L));
+
+        SeckillOrderMessage idConflict = signed("ORD-LEAN-1", 999L, "req-other", 1L, 2, 1);
+        when(reservations.findReservation(500L, "ORD-LEAN-1")).thenReturn(new ReservationSnapshot(
+                "ORD-LEAN-1", ReservationState.KAFKA_ACKED, 999L, "req-other", 3, 1L, 2, 1, 1L, 0, 2L, idConflict));
+        assertEquals(Outcome.QUARANTINED, service.consume(idConflict, 0, 2L));
+        assertEquals("ORDER_ID_IDENTITY_CONFLICT", quarantineByCoord.get("0:2").quarantineReason());
+
+        SeckillOrderMessage reqConflict = signed("ORD-LEAN-2", 101L, "req-lean-1", 1L, 3, 1);
+        when(reservations.findReservation(500L, "ORD-LEAN-2")).thenReturn(new ReservationSnapshot(
+                "ORD-LEAN-2", ReservationState.KAFKA_ACKED, 101L, "req-lean-1", 3, 1L, 3, 1, 1L, 0, 3L, reqConflict));
+        when(recordMapper.insert(eq("ORD-LEAN-2"), anyLong(), anyLong(), anyString(), anyLong(),
+                anyInt(), anyInt(), anyLong(), anyInt(), anyString(), anyString(), any(), any(), any()))
+                .thenThrow(new DuplicateKeyException("uk_kd_request"));
+        assertEquals(Outcome.QUARANTINED, service.consume(reqConflict, 0, 3L));
+        assertEquals("REQUEST_KEY_ORDER_CONFLICT", quarantineByCoord.get("0:3").quarantineReason());
+
+        var batch = freshBatch();
+        service.configureCombinedCheck(new MockEnvironment()
+                .withProperty("mall.order.kafka-durable.lean-allocation-check", "true"));
+        when(recordMapper.noBlockedAllocation(any())).thenReturn(true);
+        when(orderMapper.insertBatchStrict(any())).thenReturn(2);
+        assertTrue(service.tryCreateBatch(batch));
+        verify(recordMapper).noBlockedAllocation(any());
+        verify(recordMapper, never()).noReplayOrBlockedAllocation(any());
+        assertFalse(service.tryCreateBatch(batch));
+
+        var shardedEnv = new MockEnvironment()
+                .withProperty("mall.order.kafka-durable.lean-allocation-check", "true");
+        shardedEnv.setActiveProfiles("sharding");
+        service.configureCombinedCheck(shardedEnv);
+        assertEquals(0.0, registry.get("mall.order.kafka_durable.lean_allocation_check").gauge().value());
+    }
+
+    @Test
+    void concurrentDuplicateKeyReconcilesInFreshTransactionSnapshotWithoutFalseQuarantine() {
+        service.configureCombinedCheck(new MockEnvironment()
+                .withProperty("mall.order.kafka-durable.lean-allocation-check", "true"));
+        when(reservations.readMeta(500L)).thenReturn(new ActivityMeta("redis-kafka-durable", 1L, 5, "run-1"));
+        SeckillOrderMessage winner = signed("ORD-RACE-1", 101L, "req-race-1", 1L, 1, 1);
+        when(reservations.findReservation(500L, "ORD-RACE-1")).thenReturn(new ReservationSnapshot(
+                "ORD-RACE-1", ReservationState.KAFKA_ACKED, 101L, "req-race-1", 3, 1L, 1, 1, 1L, 0, 1L, winner));
+
+        DurableRecord committedRecord = new DurableRecord("ORD-RACE-1", 500L, 101L, "req-race-1",
+                1L, 1, 1, 1L, 3, winner.getAllocationSignature(), "CREATED", 0, 1L, null);
+        SeckillOrder committedOrder = new SeckillOrder();
+        committedOrder.setOrderId("ORD-RACE-1");
+        committedOrder.setUserId(101L);
+        committedOrder.setActivityId(500L);
+        committedOrder.setProductCode("SKU-1");
+        committedOrder.setMerchantId(1L);
+        committedOrder.setQuantity(1);
+        committedOrder.setSeckillPrice(new BigDecimal("10.00"));
+        committedOrder.setStockBucket(SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET);
+        committedOrder.setStatus(0);
+
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var rolledBack = new java.util.concurrent.atomic.AtomicBoolean();
+        org.mockito.Mockito.doAnswer(invocation -> {
+            org.springframework.transaction.support.TransactionCallback<?> cb = invocation.getArgument(0);
+            var status = new org.springframework.transaction.support.SimpleTransactionStatus();
+            attempts.incrementAndGet();
+            var result = cb.doInTransaction(status);
+            if (attempts.get() == 1) {
+                rolledBack.set(status.isRollbackOnly());
+            }
+            return result;
+        }).when(tx).execute(any());
+        when(recordMapper.isNewAllocationLean(0, 1L, "ORD-RACE-1", 500L, 101L)).thenReturn(true);
+        when(recordMapper.insert(eq("ORD-RACE-1"), anyLong(), anyLong(), anyString(), anyLong(),
+                anyInt(), anyInt(), anyLong(), anyInt(), anyString(), anyString(), any(), any(), any()))
+                .thenThrow(new DuplicateKeyException("pk_order_id"));
+        when(recordMapper.findByOrderId("ORD-RACE-1"))
+                .thenAnswer(inv -> attempts.get() == 1 ? null : committedRecord);
+        when(recordMapper.findByRequest(500L, 101L, "req-race-1"))
+                .thenAnswer(inv -> attempts.get() == 1 ? null : committedRecord);
+        when(orderMapper.findOwned("ORD-RACE-1", 101L))
+                .thenAnswer(inv -> attempts.get() == 1 ? null : committedOrder);
+
+        assertEquals(Outcome.IDEMPOTENT_REPLAY, service.consume(winner, 0, 1L));
+        assertTrue(rolledBack.get());
+        assertEquals(2, attempts.get());
+        assertTrue(quarantineByCoord.isEmpty());
+        verify(reservations, never()).pause(500L);
+        verify(reservations, never()).recordQuarantine(anyLong(), anyString(), anyString());
+    }
 }

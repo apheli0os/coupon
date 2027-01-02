@@ -12,6 +12,7 @@ import com.mall.order.service.SeckillOrderBatchFailure;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.listener.BatchListenerFailedException;
@@ -28,10 +29,13 @@ import java.util.function.Function;
 @Component
 public class SeckillOrderConsumer {
 
+    private static final int MAX_ISOLATED_FETCH_WAIT_MS = 2500;
+
     private final OrderService orderService;
     private final AdmissionFeignClient admissions;
     private final boolean sharded;
     private final ObjectProvider<OrderEventRelay> eventRelay;
+    private volatile int isolatedFetchWaitMs;
 
     public SeckillOrderConsumer(OrderService orderService, AdmissionFeignClient admissions, Environment environment) {
         this(orderService, admissions, environment, null);
@@ -46,8 +50,29 @@ public class SeckillOrderConsumer {
         this.eventRelay = eventRelay;
     }
 
+    @Autowired(required = false)
+    void configureIsolatedFetch(@Value("${mall.order.kafka.isolated-fetch-wait-ms:0}") int waitMs) {
+        if (waitMs < 0 || waitMs > MAX_ISOLATED_FETCH_WAIT_MS) {
+            throw new IllegalArgumentException("Isolated fetch wait must be 0..2500 ms");
+        }
+        isolatedFetchWaitMs = waitMs;
+    }
+
+    public String[] isolatedFetchProperties() {
+        int waitMs = isolatedFetchWaitMs;
+        if (waitMs <= 0) {
+            return new String[]{"max.poll.records=32"};
+        }
+        return new String[]{
+                "max.poll.records=32",
+                "fetch.min.bytes=1",
+                "fetch.max.wait.ms=" + waitMs
+        };
+    }
+
     @KafkaListener(topics = CommonConstant.MQ_TOPIC_SECKILL,
             groupId = CommonConstant.MQ_GROUP_SECKILL_ORDER,
+            concurrency = "${mall.order.kafka.compatibility-workers:${spring.kafka.listener.concurrency:1}}",
             containerFactory = "seckillBatchListenerContainerFactory",
             properties = {"max.poll.records=${mall.order.kafka.max-poll-records:256}",
                     "fetch.min.bytes=${mall.order.kafka.fetch-min-bytes:32768}",
@@ -58,6 +83,7 @@ public class SeckillOrderConsumer {
     }
 
     @KafkaListener(topics = CommonConstant.MQ_TOPIC_DURABLE_ORDER, groupId = "#{@purchaseGroups.orders()}",
+            concurrency = "${mall.order.kafka.compatibility-workers:${spring.kafka.listener.concurrency:1}}",
             containerFactory = "seckillBatchListenerContainerFactory",
             properties = {"max.poll.records=${mall.order.kafka.max-poll-records:256}",
                     "fetch.min.bytes=${mall.order.kafka.durable-fetch-min-bytes:16384}",
@@ -80,7 +106,7 @@ public class SeckillOrderConsumer {
 
     @KafkaListener(topics = OrderFailureProtocol.RETRY_TOPIC, groupId = "order-admission-v2-retry-group",
             concurrency = "${mall.order.kafka.isolated-concurrency:2}", containerFactory = "seckillBatchListenerContainerFactory",
-            properties = "max.poll.records=32")
+            properties = "#{__listener.isolatedFetchProperties()}")
     public void onIsolatedMessages(List<SeckillOrderMessage> messages) {
         onDurableMessages(messages);
     }

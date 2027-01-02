@@ -9,11 +9,13 @@ type Attempt = { requestId: string; orderId?: string; state?: SeckillReceiptStat
 type Run = { scope: Scope; controller: AbortController; deadline: number }
 type Operations = { buy: typeof seckillBuy; receipt: typeof seckillReceipt; result: typeof seckillResult }
 const liveOperations = { buy: seckillBuy, receipt: seckillReceipt, result: seckillResult }
-export type OrderRetryMode = 'standard' | 'quick-first' | 'quick-second'
-export type OrderRetryPlan = { delayMs: number; nextMode: OrderRetryMode }
+export type OrderRetryMode = 'standard' | 'quick-first' | 'quick-second' | 'await-fast'
+export type OrderRetryPlan = { delayMs: number; nextMode: OrderRetryMode; awaitCreation?: true }
 const maxAutoQueries = 14
 const readWindowMs = 65_000
 const quickRecheckShiftMs = 600
+const fastAwaitRecheckBaseMs = 100
+const fastAwaitRecheckJitterMs = 150
 const receiptUnavailable = '暂时无法查询本次回执，请重新登录或稍后重试。'
 
 const nonEmptyOrderResultKeys = new Set([
@@ -59,6 +61,13 @@ export function resolveOrderRetryPlan(
   randomValue = Math.random(),
 ): OrderRetryPlan {
   const safeRandom = Number.isFinite(randomValue) ? Math.min(Math.max(randomValue, 0), 0.9999999999999999) : 0
+  if (round === 1 && mode === 'await-fast') {
+    return {
+      delayMs: fastAwaitRecheckBaseMs + Math.floor(safeRandom * fastAwaitRecheckJitterMs),
+      nextMode: 'standard',
+      awaitCreation: true,
+    }
+  }
   const jitter = Math.floor(safeRandom * 500)
   const baseDelay = Math.min(1000 * 2 ** (round - 1), 5000) + jitter
   if (round === 1 && mode === 'quick-first') {
@@ -75,8 +84,8 @@ export function resolveNextOrderRetryMode(
   mode: OrderRetryMode,
   succeededEmptyPending: boolean,
 ): OrderRetryMode {
-  if (round === 1 && mode === 'quick-first') {
-    return succeededEmptyPending ? 'quick-first' : 'standard'
+  if (round === 1 && (mode === 'quick-first' || mode === 'await-fast')) {
+    return succeededEmptyPending ? mode : 'standard'
   }
   if (round === 2 && mode === 'quick-second') {
     return 'quick-second'
@@ -220,7 +229,7 @@ export function useSeckillAttempt(
   function retry(
     run: Run,
     round: number,
-    next: (nextMode: OrderRetryMode) => void,
+    next: (nextMode: OrderRetryMode, awaitNext: boolean) => void,
     waiting: string,
     stopped: string,
     mode: OrderRetryMode = 'standard',
@@ -231,7 +240,7 @@ export function useSeckillAttempt(
       timer = setTimeout(() => {
         if (!current(run)) return
         if (Date.now() >= run.deadline) notice.value = stopped
-        else next(plan.nextMode)
+        else next(plan.nextMode, plan.awaitCreation === true)
       }, plan.delayMs)
     } else {
       notice.value = stopped
@@ -286,7 +295,7 @@ export function useSeckillAttempt(
       const stopped = isDurableAccepted(state) ? '请求已持久受理，订单尚未生成。可以稍后重新查询。'
         : expected ? '暂未查到本次订单，可以稍后重新查询。' : '暂未查到此活动的订单。'
       const effectiveMode = resolveNextOrderRetryMode(round, retryMode, emptyPending)
-      retry(run, round, nextMode => void pollOrder(run, expected, round + 1, nextMode), waiting, stopped, effectiveMode)
+      retry(run, round, (nextMode, awaitNext) => void pollOrder(run, expected, round + 1, nextMode, awaitNext), waiting, stopped, effectiveMode)
     }
   }
 
@@ -306,7 +315,9 @@ export function useSeckillAttempt(
     run.deadline = Date.now() + readWindowMs
     if (freshPurchase && (found.state === 'KAFKA_DURABLE_ACCEPTED'
       || (alignOrderRead && (found.state === 'PROVISIONAL' || found.state === 'DURABLY_ACCEPTED')))) {
-      const retryMode: OrderRetryMode = quickRecheck && found.state === 'KAFKA_DURABLE_ACCEPTED' ? 'quick-first' : 'standard'
+      const retryMode: OrderRetryMode = found.state === 'KAFKA_DURABLE_ACCEPTED'
+        ? (awaitCreation ? 'await-fast' : quickRecheck ? 'quick-first' : 'standard')
+        : 'standard'
       notice.value = found.state === 'PROVISIONAL' ? '库存暂扣处理中，正在查询订单…' : '请求已持久受理，等待订单生成…'
       if (awaitCreation && found.state === 'KAFKA_DURABLE_ACCEPTED') {
         void pollOrder(run, found.orderId, 1, retryMode, true)

@@ -217,6 +217,11 @@ RetryAfterSubmitLockExpiry ==
         /\ ~CombinedCaptureDecision("owner", "open", order, channel)
         /\ ~InsertIgnoreCaptureDecision("owner", "open", order, channel)
 
+PeerCannotRecapture ==
+    \A buyer \in Buyers, snapshot \in {"open", "idle"} :
+        (asyncV2 /\ (buyer # "owner" \/ captured > 0 \/ order # "open")) =>
+            /\ ~SplitCaptureDecision(buyer, snapshot, order, channel)
+            /\ ~InsertIgnoreCaptureDecision(buyer, snapshot, order, channel)
 UserCaptureMatchesOrderAndAmount ==
     captureSource = "user" => (channel # "empty" /\ amount = 1 /\ orderIdentity = "owned")
 CouponUnchangedAfterCharge ==
@@ -249,4 +254,6 @@ RefundAckConverges == refundSent ~> refundSaved
 InvalidRefundBacksOff == (RefundReportable /\ ~OriginalBindingValid) ~> (lookup = "backoff")
 RefundConverges == ledger = "refundDue" ~> ledger = "refunded"
 DeliveryConverges == channel # "empty" ~> ledger # "empty"
+CachedActiveFlagPreservesDebitedConstraint ==
+    order = "debited" => (asyncV2 /\ channel # "empty" /\ captured = 1 /\ lockSnapshot = "idle")
 ====

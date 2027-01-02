@@ -1,6 +1,7 @@
 package com.mall.order.config;
 
 import com.mall.common.message.PaymentCapturedMessage;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -24,6 +25,9 @@ import java.util.Properties;
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnProperty(name = "mall.order.payment.async-posting", havingValue = "true")
 public class MerchantPaymentConfig {
+    private static final int MERCHANT_FETCH_MIN_BYTES = 4096;
+    private static final int MAX_FETCH_WAIT_MS = 100;
+
     @Bean
     public NewTopic paymentCapturedTopic(@Value("${mall.kafka.topic.partitions:8}") int partitions,
                                          @Value("${mall.kafka.topic.replicas:1}") int replicas) {
@@ -45,13 +49,29 @@ public class MerchantPaymentConfig {
             ConsumerFactory<Object, Object> consumerFactory,
             ConcurrentKafkaListenerContainerFactoryConfigurer configurer,
             @Value("${mall.order.payment.merchant-merge-poll:false}") boolean mergePoll,
-            @Value("${mall.order.payment.merchant-batch-size:1}") int batchSize, MeterRegistry registry) {
+            @Value("${mall.order.payment.merchant-batch-size:1}") int batchSize,
+            @Value("${mall.order.payment.merchant-fetch-wait-ms:0}") int fetchWaitMs,
+            MeterRegistry registry) {
+        boolean merge = mergePoll && batchSize > 1;
+        if (fetchWaitMs < 0 || fetchWaitMs > MAX_FETCH_WAIT_MS) {
+            throw new IllegalArgumentException(
+                    "Merchant payment fetch-wait-ms must be between 0 and " + MAX_FETCH_WAIT_MS);
+        }
+        if (fetchWaitMs > 0 && !merge) {
+            throw new IllegalArgumentException(
+                    "Merchant payment fetch-wait-ms requires merge-poll and batch-size > 1");
+        }
         var factory = new ConcurrentKafkaListenerContainerFactory<Object, Object>();
         configurer.configure(factory, consumerFactory);
         factory.setBatchListener(true);
-        boolean merge = mergePoll && batchSize > 1;
+        int fetchMinBytes = fetchWaitMs > 0 ? MERCHANT_FETCH_MIN_BYTES : 0;
         registry.gauge("mall.order.payment.merchant.poll.merge.enabled", merge ? 1 : 0);
-        factory.setContainerCustomizer(container -> configurePosting(container.getContainerProperties(), merge));
+        Gauge.builder("mall.order.payment.merchant.fetch.wait.ms", () -> fetchWaitMs)
+                .strongReference(true).register(registry);
+        Gauge.builder("mall.order.payment.merchant.fetch.min.bytes", () -> fetchMinBytes)
+                .strongReference(true).register(registry);
+        factory.setContainerCustomizer(container ->
+                configurePosting(container.getContainerProperties(), merge, fetchWaitMs));
         var errors = new DefaultErrorHandler((record, failure) -> {
             throw new IllegalStateException("Merchant delivery requires durable evidence", failure);
         }, new FixedBackOff(1000L, FixedBackOff.UNLIMITED_ATTEMPTS));
@@ -60,7 +80,7 @@ public class MerchantPaymentConfig {
         return factory;
     }
 
-    private static void configurePosting(ContainerProperties settings, boolean merge) {
+    private static void configurePosting(ContainerProperties settings, boolean merge, int fetchWaitMs) {
         settings.setAckMode(ContainerProperties.AckMode.BATCH);
         settings.setSyncCommits(true);
         settings.setSubBatchPerPartition(!merge);
@@ -71,6 +91,10 @@ public class MerchantPaymentConfig {
         overrides.setProperty(ErrorHandlingDeserializer.VALUE_DESERIALIZER_CLASS, JsonDeserializer.class.getName());
         overrides.setProperty(JsonDeserializer.USE_TYPE_INFO_HEADERS, "false");
         overrides.setProperty(JsonDeserializer.VALUE_DEFAULT_TYPE, PaymentCapturedMessage.class.getName());
+        if (fetchWaitMs > 0) {
+            overrides.setProperty(ConsumerConfig.FETCH_MIN_BYTES_CONFIG, Integer.toString(MERCHANT_FETCH_MIN_BYTES));
+            overrides.setProperty(ConsumerConfig.FETCH_MAX_WAIT_MS_CONFIG, Integer.toString(fetchWaitMs));
+        }
         settings.setKafkaConsumerProperties(overrides);
     }
 }

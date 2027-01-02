@@ -30,6 +30,17 @@ Allocate(sequence, k) ==
   THEN [sequence EXCEPT ![k] = Cardinality(Funded(sequence)) + 1]
   ELSE sequence
 
+QueueOf(k, hot) == IF hot THEN Buyer(k) % 2 ELSE 0
+LaneRaces ==
+  \A a,b \in Keys :
+    LET first == Allocate(ids, a)
+        after == Allocate(first, b)
+        added == Funded(after) \ Funded(ids)
+    IN /\ Cardinality(added) <= remaining
+       /\ (remaining = 1 /\ first # ids => after = first)
+       /\ (QueueOf(a, FALSE) # QueueOf(a, TRUE) => Allocate(first, a) = first)
+       /\ \A k \in Funded(first) : after[k] = first[k]
+
 Batch(a, b) ==
   LET after == Allocate(Allocate(ids, a), b)
       added == Funded(after) \ Funded(ids)
@@ -107,10 +118,16 @@ Send(k) ==
   /\ enqueued' = enqueued \cup {k}
   /\ UNCHANGED <<ids, state, remaining, phase, trusted, async, ready>>
 
+Deliverable(S) == {k \in S : state[k] \in {"fresh", "due"}}
+
 Consume(S) ==
   /\ async /\ ready /\ S \subseteq enqueued
-  /\ Persist({k \in S : state[k] \in {"fresh", "due"}}, S)
+  /\ Persist(Deliverable(S), S)
   /\ UNCHANGED <<async, enqueued, ready>>
+
+Poll ==
+  \/ \E k \in enqueued : Consume({k})
+  \/ \E a,b \in enqueued : a < b /\ Consume({a,b})
 
 ResolveDue(k) ==
   /\ ready /\ (~async \/ k \in enqueued)
@@ -121,7 +138,7 @@ WalletNext ==
   \/ AssignPartitions
   \/ /\ WalletStep /\ UNCHANGED <<async, enqueued, ready>>
   \/ \E k \in Keys : Send(k) \/ ResolveDue(k)
-  \/ \E a,b \in Keys : Consume({a,b})
+  \/ Poll
 
 NotifyWaiter ==
   /\ state[Watched] \in Committed
@@ -169,6 +186,13 @@ StrictBatch ==
        /\ ((state[a] \notin {"fresh", "due"} \/ state[b] \notin {"fresh", "due"})
            => InsertResult(S, Cardinality(S)) = state)
 
+PollBatchIsolation ==
+  \A a,b \in enqueued :
+    LET writes == Deliverable({a,b})
+        committed == InsertResult(writes, Cardinality(writes))
+    IN /\ \A k \in writes : committed[k] = "wallet" /\ ids[k] # 0
+       /\ \A k \in (Keys \ writes) : committed[k] = state[k]
+
 ReceiptIntegrity ==
   \A k \in Keys, buyer \in 1..2 :
     LET receipt == Reply(k, buyer)
@@ -215,6 +239,9 @@ PartitionHandoff == [][
 RecoveryRespectsTime == [][
   \A k \in Keys : Recover(k) => state[k] \in {"due", "elapsedDue"}
 ]_vars
+
+WalletConcurrencyPreservesDelivery ==
+  \A k \in enqueued : ids[k] # 0 /\ state[k] \in (Queued \cup Committed \cup {"lost", "exception"})
 
 RetainedGrantsRecover ==
   \A k \in Keys : (state[k] \in Queued) ~> (state[k] \in (Committed \cup {"lost", "exception"}))

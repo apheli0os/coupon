@@ -10,8 +10,10 @@ import org.mockito.ArgumentMatchers;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.mock.env.MockEnvironment;
 
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
@@ -25,6 +27,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class UserCouponCacheServiceTest {
@@ -304,5 +307,118 @@ class UserCouponCacheServiceTest {
         verify(mapper, times(2)).selectList(any());
         verify(redis, times(3)).execute(ArgumentMatchers.<RedisScript<List>>any(), anyList(), any(Object[].class));
         assertEquals(1, registry.get("mall.cache.events").tags("cache", "wallet", "outcome", "direct").counter().count());
+    }
+
+    @Test
+    void directWalletReadsHandleEmptyWalletsWithoutHintsAndKeepEvictionsWhenSwitchIsOff() {
+        var redis = mock(StringRedisTemplate.class);
+        var mapper = mock(UserCouponMapper.class);
+        var registry = new SimpleMeterRegistry();
+        var cache = new UserCouponCacheService(redis, mapper, new CacheReadMetrics(registry));
+        var environment = new MockEnvironment();
+        environment.setActiveProfiles("redis-wallet-trial");
+        cache.configureRedisWalletReads(environment);
+
+        var coupon = new UserCoupon();
+        coupon.setId(801L);
+        when(mapper.selectList(any())).thenReturn(List.of(), List.of(coupon), List.of());
+        var now = LocalDateTime.now();
+        assertTrue(cache.listUnusedCoupons(77L, now).isEmpty());
+        assertEquals(List.of(coupon), cache.listUnusedCoupons(77L, now));
+        assertTrue(cache.listUnusedCoupons(77L, now).isEmpty());
+        verifyNoInteractions(redis);
+        assertEquals(3, registry.get("mall.cache.events").tags("cache", "wallet", "outcome", "direct").counter().count());
+        assertEquals(3, registry.get("mall.cache.events").tags("cache", "wallet", "outcome", "database").counter().count());
+
+        when(redis.execute(ArgumentMatchers.<RedisScript<Long>>any(), anyList(), any(Object[].class)))
+                .thenReturn(1L, 2L);
+        cache.evictUnusedCoupons(77L);
+        cache.evictUnusedCouponsBatch(List.of(77L, 78L));
+        verify(redis, times(2)).execute(ArgumentMatchers.<RedisScript<Long>>any(), anyList(), any(Object[].class));
+        assertEquals(0, registry.get("mall.cache.events").tags("cache", "wallet", "outcome", "eviction_omitted").counter().count());
+    }
+
+    @Test
+    void omitUnusedIndexEvictionFlagHasNoEffectOutsideDirectWalletReads() {
+        var redis = mock(StringRedisTemplate.class);
+        var registry = new SimpleMeterRegistry();
+        var cache = new UserCouponCacheService(redis, mock(UserCouponMapper.class), new CacheReadMetrics(registry));
+        var environment = new MockEnvironment()
+                .withProperty("mall.coupon.redis-wallet.omit-unused-index-eviction", "true");
+        cache.configureRedisWalletReads(environment);
+
+        when(redis.execute(ArgumentMatchers.<RedisScript<Long>>any(), anyList(), any(Object[].class)))
+                .thenReturn(1L, 2L);
+        cache.evictUnusedCoupons(50L);
+        cache.evictUnusedCouponsBatch(List.of(50L, 51L));
+        verify(redis, times(2)).execute(ArgumentMatchers.<RedisScript<Long>>any(), anyList(), any(Object[].class));
+        assertEquals(0, registry.get("mall.cache.events").tags("cache", "wallet", "outcome", "eviction_omitted").counter().count());
+    }
+
+    @Test
+    void omitUnusedIndexEvictionSkipsOptionalRedisEvictionsCountsValidUsersAndPreservesStrongConfirmations() {
+        var redis = mock(StringRedisTemplate.class);
+        var mapper = mock(UserCouponMapper.class);
+        var registry = new SimpleMeterRegistry();
+        var cache = new UserCouponCacheService(redis, mapper, new CacheReadMetrics(registry));
+        var environment = new MockEnvironment()
+                .withProperty("mall.coupon.redis-wallet.omit-unused-index-eviction", "true");
+        environment.setActiveProfiles("redis-wallet-trial");
+        cache.configureRedisWalletReads(environment);
+
+        when(mapper.selectList(any())).thenReturn(List.of());
+        assertTrue(cache.listUnusedCoupons(21L, LocalDateTime.now()).isEmpty());
+
+        cache.evictUnusedCoupons(null);
+        cache.evictUnusedCouponsBatch(null);
+        cache.evictUnusedCouponsBatch(List.of());
+        cache.evictUnusedCouponsBatch(Arrays.asList((Long) null));
+        cache.evictUnusedCouponsBatch(Arrays.asList(null, null));
+        cache.evictUnusedCoupons(21L);
+        cache.evictUnusedCouponsBatch(List.of(22L));
+        cache.evictUnusedCouponsBatch(Arrays.asList(23L, null, 23L, 24L));
+        verifyNoInteractions(redis);
+        assertEquals(4, registry.get("mall.cache.events").tags("cache", "wallet", "outcome", "eviction_omitted").counter().count());
+
+        when(redis.execute(ArgumentMatchers.<RedisScript<Long>>any(), anyList(), any(Object[].class)))
+                .thenReturn(1L, 2L, 1L, null);
+        cache.evictIssuedWallet(31L);
+        cache.evictIssuedWallets(List.of(32L, 33L));
+        cache.evictRefundWallet(34L);
+        assertThrows(IllegalStateException.class, () -> cache.evictRefundWallet(35L));
+        verify(redis, times(4)).execute(ArgumentMatchers.<RedisScript<Long>>any(), anyList(), any(Object[].class));
+        assertEquals(4, registry.get("mall.cache.events").tags("cache", "wallet", "outcome", "eviction_omitted").counter().count());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void omittedOptionalEvictionsStillInvalidateLocalReadHints() {
+        var redis = mock(StringRedisTemplate.class);
+        var mapper = mock(UserCouponMapper.class);
+        var registry = new SimpleMeterRegistry();
+        var cache = new UserCouponCacheService(redis, mapper, new CacheReadMetrics(registry));
+        var now = LocalDateTime.now();
+        var coupon = new UserCoupon();
+        coupon.setId(901L);
+        when(redis.execute(ArgumentMatchers.<RedisScript<List>>any(), anyList(), any(), any(), any(), any(), any()))
+                .thenReturn(List.of("901"));
+        when(mapper.selectList(any())).thenReturn(List.of(coupon));
+
+        assertEquals(List.of(coupon), cache.listUnusedCoupons(41L, now));
+        assertEquals(List.of(coupon), cache.listUnusedCoupons(42L, now));
+
+        var omittedEnv = new MockEnvironment()
+                .withProperty("mall.coupon.redis-wallet.omit-unused-index-eviction", "true");
+        omittedEnv.setActiveProfiles("redis-wallet-trial");
+        cache.configureRedisWalletReads(omittedEnv);
+        cache.evictUnusedCoupons(41L);
+        cache.evictUnusedCouponsBatch(Arrays.asList(42L, null, 42L));
+        assertEquals(2, registry.get("mall.cache.events").tags("cache", "wallet", "outcome", "eviction_omitted").counter().count());
+
+        cache.configureRedisWalletReads(new MockEnvironment());
+        assertEquals(List.of(coupon), cache.listUnusedCoupons(41L, now));
+        assertEquals(List.of(coupon), cache.listUnusedCoupons(42L, now));
+        verify(redis, times(4)).execute(ArgumentMatchers.<RedisScript<List>>any(), anyList(), any(), any(), any(), any(), any());
+        assertEquals(0, registry.get("mall.cache.events").tags("cache", "wallet", "outcome", "direct").counter().count());
     }
 }

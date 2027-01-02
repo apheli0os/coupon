@@ -35,6 +35,19 @@ WidthSafety ==
     /\ TakeCount(GuardedLimit, "deferred", 32) = 32
     /\ ~GuardedReady(GuardedLimit, 33, 33, 33)
 ASSUME WidthSafety
+MerchantCommitWidth(size, singleDatabase, bulk, asynchronous) ==
+    IF size = 32 /\ singleDatabase /\ bulk /\ asynchronous THEN 32 ELSE 16
+MerchantCommitCanAccount(size, rows, posted, accepted, acknowledged) ==
+    /\ rows \in 1..size /\ posted = rows /\ accepted = rows /\ acknowledged = rows
+MerchantCommitSafety ==
+    \A size \in {16, 32}, singleDatabase, bulk, asynchronous \in BOOLEAN :
+        LET cap == MerchantCommitWidth(size, singleDatabase, bulk, asynchronous)
+        IN \A rows \in 1..33 :
+             \A posted, inserted, ack \in {rows, rows - 1} :
+                 MerchantCommitCanAccount(cap, rows, posted, inserted, ack)
+                   <=> (rows <= 16 \/ (rows <= 32 /\ size = 32 /\ singleDatabase /\ bulk /\ asynchronous))
+                       /\ posted = rows /\ inserted = rows /\ ack = rows
+ASSUME MerchantCommitSafety
 
 Tickets == 1..3
 Orders == 1..2
@@ -42,8 +55,8 @@ Workers == 1..MaxWorkers
 Order(i) == IF i = 3 THEN 1 ELSE i
 Keys(group) == {Order(i) : i \in group}
 VARIABLES phase, fifo, batches, workerLimit, charged, debited, published, writes, expired, valid, uncertain, withdrawn, merchant
-VARIABLES mode, stale, activeGuard
-protocol == <<mode, stale, activeGuard>>
+VARIABLES mode, stale, activeGuard, assist
+protocol == <<mode, stale, activeGuard, assist>>
 vars == <<phase, fifo, batches, workerLimit, charged, debited, published, writes, expired, valid, uncertain, withdrawn, merchant, protocol>>
 NeedsSnapshot(i) == mode[i] \in {"confirmed", "deferred"}
 Matches(i) == ~NeedsSnapshot(i) \/ i \notin stale
@@ -68,12 +81,16 @@ Init ==
     /\ \E sample \in ModeSamples :
            mode = sample[1] /\ stale = sample[2]
     /\ activeGuard \in IF \E i \in Tickets : mode[i] = "deferred" THEN {TRUE, FALSE} ELSE {TRUE}
+    /\ assist \in IF workerLimit = 2 /\ activeGuard /\ mode[1] = "deferred" THEN BOOLEAN ELSE {FALSE}
     /\ uncertain = {} /\ withdrawn = {} /\ merchant = {}
 
 SetPhase(group, state) == [i \in Tickets |-> IF i \in group THEN state ELSE phase[i]]
 Waiting == {i \in Tickets : phase[i] = "waiting"}
+Busy == {w \in Workers : batches[w] # {}}
+FullPrefix == Len(fifo) >= 2 /\ \A i \in 1..2 : mode[fifo[i]] = "deferred"
 Reserve(w) ==
     /\ w <= workerLimit /\ batches[w] = {} /\ fifo # <<>>
+    /\ ~assist \/ Busy = {} \/ FullPrefix
     /\ LET i == Head(fifo) IN
            /\ fifo' = Tail(fifo)
            /\ batches' = [batches EXCEPT ![w] = {i}]
@@ -218,6 +235,11 @@ Next == (Advance \/ BulkDeliver \/ \E k \in Orders : Expire(k) \/ Deliver(k)) /\
 Spec == Init /\ [][Next]_vars /\ WF_vars(Advance /\ UNCHANGED protocol)
         /\ (\A k \in Orders : WF_vars(Deliver(k) /\ UNCHANGED protocol))
 Assigned == UNION {batches[w] : w \in Workers}
+AssistTakesOldest ==
+    [][(assist /\ Cardinality(Busy) = 1 /\ Cardinality(Busy') = 2) =>
+        (FullPrefix /\ Head(fifo) \in Assigned' /\ fifo' = Tail(fifo))]_vars
+SparseCanDrain ==
+    (assist /\ Busy = {} /\ Len(fifo) > 0) => ENABLED (Reserve(1) /\ UNCHANGED protocol)
 OneWriter == /\ Assigned = {i \in Tickets : phase[i] \in {"leader", "claimed"}}
              /\ withdrawn \cap Assigned = {}
              /\ Cardinality({w \in Workers : batches[w] # {}}) <= workerLimit

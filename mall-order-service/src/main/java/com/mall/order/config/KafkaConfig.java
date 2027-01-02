@@ -45,11 +45,13 @@ public class KafkaConfig {
 
     private static final String DURABLE_FETCH_MIN_BYTES = "4096";
     private static final String DURABLE_FETCH_WAIT_METRIC = "mall.order.kafka_durable.listener_fetch_wait_ms";
+    private static final String DURABLE_CONCURRENCY_METRIC = "mall.order.kafka_durable.listener_concurrency";
     private static final String GROUP_OFFSETS_METRIC = "mall.order.kafka_durable.group_offsets";
     private static final long OFFSET_INTERVAL_MS = 100;
+    private static final int MAX_IDLE_FETCH_WAIT_MS = 2500;
 
     @Value("${mall.kafka.topic.partitions:8}")
-    private int partitions;
+    private int partitions = 8;
 
     @Value("${mall.kafka.topic.replicas:1}")
     private int replicas;
@@ -183,9 +185,13 @@ public class KafkaConfig {
             ConsumerFactory<Object, Object> consumerFactory,
             ConcurrentKafkaListenerContainerFactoryConfigurer configurer,
             @Value("${mall.order.kafka-durable.fetch-wait-ms:0}") int fetchWaitMs,
+            @Value("${mall.order.kafka-durable.concurrency:0}") int durableConcurrency,
             MeterRegistry registry) {
         if (fetchWaitMs < 0 || fetchWaitMs > 100) {
             throw new IllegalArgumentException("Kafka durable fetch-wait-ms must be between 0 and 100");
+        }
+        if (durableConcurrency < 0 || durableConcurrency > partitions) {
+            throw new IllegalArgumentException("Kafka durable concurrency must be between 0 and topic partitions");
         }
         if (fetchWaitMs != 0 && !orderedBatches) {
             throw new IllegalArgumentException("Kafka durable fetch-wait-ms requires ordered batches");
@@ -195,6 +201,9 @@ public class KafkaConfig {
         }
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory = new ConcurrentKafkaListenerContainerFactory<>();
         configurer.configure(factory, consumerFactory);
+        if (durableConcurrency > 0) {
+            factory.setConcurrency(durableConcurrency);
+        }
         factory.setBatchListener(orderedBatches);
         ContainerProperties properties = factory.getContainerProperties();
         properties.setAckMode(orderedBatches ? ContainerProperties.AckMode.BATCH : ContainerProperties.AckMode.RECORD);
@@ -203,6 +212,7 @@ public class KafkaConfig {
         }
         var effectiveFetchWait = new AtomicInteger(-1);
         var effectiveGrouping = new AtomicInteger(-1);
+        var effectiveConcurrency = new AtomicInteger(-1);
         factory.setContainerCustomizer(container -> {
             var listener = container.getContainerProperties();
             var overrides = (Properties) listener.getKafkaConsumerProperties().clone();
@@ -227,6 +237,8 @@ public class KafkaConfig {
                 recordSetting(registry, DURABLE_FETCH_WAIT_METRIC, effectiveFetchWait, appliedWait);
                 recordSetting(registry, GROUP_OFFSETS_METRIC, effectiveGrouping,
                         listener.getAckMode() == ContainerProperties.AckMode.COUNT_TIME ? 1 : 0);
+                recordSetting(registry, DURABLE_CONCURRENCY_METRIC, effectiveConcurrency,
+                        durableConcurrency > 0 ? durableConcurrency : container.getConcurrency());
             }
         });
         factory.setCommonErrorHandler(new DurableOrderErrorHandler());
@@ -338,10 +350,30 @@ public class KafkaConfig {
     @Bean("dlqKafkaListenerContainerFactory")
     public ConcurrentKafkaListenerContainerFactory<Object, Object> dlqKafkaListenerContainerFactory(
             ConsumerFactory<Object, Object> consumerFactory,
-            ConcurrentKafkaListenerContainerFactoryConfigurer configurer) {
+            ConcurrentKafkaListenerContainerFactoryConfigurer configurer,
+            @Value("${mall.order.kafka.dlq-concurrency:0}") int dlqConcurrency,
+            @Value("${mall.order.kafka.idle-fetch-wait-ms:0}") int idleFetchWaitMs) {
+        if (dlqConcurrency < 0) {
+            throw new IllegalArgumentException("Kafka DLQ concurrency must be non-negative");
+        }
+        if (idleFetchWaitMs < 0 || idleFetchWaitMs > MAX_IDLE_FETCH_WAIT_MS) {
+            throw new IllegalArgumentException("Kafka idle fetch wait must be 0..2500 ms");
+        }
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         configurer.configure(factory, consumerFactory);
+        if (dlqConcurrency > 0) {
+            factory.setConcurrency(dlqConcurrency);
+        }
+        if (idleFetchWaitMs > 0) {
+            factory.setContainerCustomizer(container -> {
+                var listener = container.getContainerProperties();
+                var overrides = (Properties) listener.getKafkaConsumerProperties().clone();
+                overrides.setProperty(ConsumerConfig.FETCH_MIN_BYTES_CONFIG, "1");
+                overrides.setProperty(ConsumerConfig.FETCH_MAX_WAIT_MS_CONFIG, Integer.toString(idleFetchWaitMs));
+                listener.setKafkaConsumerProperties(overrides);
+            });
+        }
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.RECORD);
         DefaultErrorHandler errorHandler = new DefaultErrorHandler(
                 (record, ex) -> log.error("[DLQ-SKIP] DLQ 消息处理/反序列化异常，已跳过避免递归死信 topic={} partition={} offset={}",
