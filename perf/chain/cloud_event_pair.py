@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 from contextlib import ExitStack
 
@@ -13,7 +14,8 @@ from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
     ACK_PAIR, ASSIST_PAIRS, BROKER_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS,
     EVENT_PAIR, FETCH_PAIRS,
-    HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
+    HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, ORDER_FETCH, ORDER_OFFSET, ORDER_PAIRS,
+    PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
@@ -46,6 +48,10 @@ PROFILES = {
     ASSIST_PAIRS[1]: ('assist', 'baseline'),
     BROKER_PAIRS[0]: ('baseline', 'broker-c1'),
     BROKER_PAIRS[1]: ('broker-c1', 'baseline'),
+    ORDER_FETCH[0]: ('baseline', 'fill'),
+    ORDER_FETCH[1]: ('fill', 'baseline'),
+    ORDER_OFFSET[0]: ('baseline', 'offset'),
+    ORDER_OFFSET[1]: ('offset', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -246,6 +252,10 @@ def validate_arms(control, trial):
     if suite in COMPAT_PAIRS:
         for arm, workers in ((control, 8), (trial, 1)):
             require(arm.get('compatibility_workers') == workers, 'Unexpected compatibility consumer count')
+    if suite in ORDER_PAIRS:
+        for arm in (control, trial):
+            require(arm['create_settings'] == order_settings(arm['batch_profile'])
+                    and arm['group_positions'] == arm['end_offsets']['current'], 'Missing final order group evidence')
     if suite in BROKER_PAIRS:
         for arm, expected in ((control, []), (trial, lab.compilation_flags('smoke'))):
             assert_compilation_profile(arm['application_compilation_flags'], False)
@@ -294,6 +304,77 @@ def validate_arms(control, trial):
                     'Incomplete idle consumer or topic offset evidence')
 
 
+def order_settings(profile):
+    require(profile in ('baseline', 'fill', 'offset'), 'Unsupported order comparison')
+    return dict(wait_ms=80 if profile == 'fill' else 0, group_offsets=profile == 'offset')
+
+
+def order_positions(raw, ends):
+    require(len(ends) == 8 and all(type(v) is int and v >= 0 for v in ends), 'Missing order high watermarks')
+    positions = {}
+    for line in raw.splitlines():
+        fields = line.split()
+        if fields[:2] != [lab.GROUP, lab.TOPIC]:
+            continue
+        require(len(fields) >= 6 and fields[2].isdecimal(), 'Incomplete order offset')
+        partition = int(fields[2])
+        require(partition in range(8) and partition not in positions, 'Duplicate or invalid partition')
+        current, last, lag = fields[3:6]
+        require(last == str(ends[partition]), 'Durable order log advanced during verification')
+        if current == '-' and last == '0' and lag in ('0', '-'):
+            positions[partition] = 0
+        else:
+            require(current == last and lag == '0', 'Durable order work remains uncommitted')
+            positions[partition] = int(current)
+    require(len(positions) == 8, 'Incomplete order group assignment')
+    return [positions[k] for k in range(8)]
+
+
+def final_order_positions(name, ends):
+    lab.check_host()
+    require(re.fullmatch('checkout-[a-f0-9]{12}', name), 'Invalid order stack')
+    raw = lab.execute(['docker', 'exec', name + '-1', '/opt/kafka/bin/kafka-consumer-groups.sh',
+                       '--bootstrap-server', name + '-1:9094', '--describe', '--group', lab.GROUP], timeout=30)
+    return order_positions(raw, ends)
+
+
+def creation_cost(row, complete=False):
+    delta = row['delta']
+    clients = {k.removeprefix('consumer_current_fetch_') for k in delta if k.startswith('consumer_current_fetch_')}
+    require(len(clients) == 8 and all(type(v) is int and v >= 0 for k, v in delta.items() if k.startswith('durable_')),
+            'Reset or missing order counters')
+
+    def total(prefix, optional=False):
+        samples = {k.removeprefix(prefix): v for k, v in delta.items() if k.startswith(prefix)}
+        if optional and not samples:
+            return None
+        require(samples.keys() == clients, 'Mismatched order consumer identities')
+        return sum(samples.values())
+
+    sizes = {size: delta['durable_listener_' + size] for size in ('one', 'small', 'medium', 'full', 'large')}
+    records = total('durable_records_')
+    offsets = total('durable_commits_')
+    rows = delta['durable_batched_orders']
+    batches = delta['durable_created_batches']
+    orders = row['final_counts']['orders']
+    timing = row['timers']['order']
+    transactions = timing.get('mall_order_db_connection_commit:create:ok', {}).get('count', 0)
+    inserts = row['sql_statements'].get('mall_order:INSERT:seckill_order', {}).get('count', 0)
+    latency = timing.get('mall_order_kafka_durable_listener_to_commit', {})
+    if complete:
+        minimum = sum(sizes[k] * size for k, size in zip(sizes, (1, 2, 5, 16, 17)))
+        require(orders == row['verified_payments'] == row['planned'] and records >= orders > 0
+                and 0 < minimum <= records and offsets > 0 and transactions >= inserts > 0
+                and 2 * batches <= rows <= min(16 * batches, orders)
+                and latency.get('count') == orders, 'Incomplete durable order creation sample')
+    return dict(listener_calls=sum(sizes.values()), sizes=sizes, fetched=records, created=orders,
+                commits=transactions, inserts=inserts, batches=batches, batched=rows,
+                offset_commits=offsets, commit_ns=total('durable_commit_ns_', optional=True),
+                fallback=delta['durable_segment_fallbacks'], deadlocks=delta['durable_batch_deadlock_retries'],
+                listener_ms=timing.get('mall_order_kafka_durable_record_to_listener:create', {}).get('mean_ms'),
+                create_ms=latency.get('mean_ms'))
+
+
 def event_counts(row):
     delta = row['delta']
     sql = row['sql_statements']
@@ -324,6 +405,8 @@ def paired_rates(control, trial):
             mixed = data['batch_profile'] in ('batch', 'ack')
             require(row['batch_enabled'] == mixed, 'Swapped event observations')
             counts = row['event_counts']
+            if data['experiment'] in ORDER_PAIRS:
+                require(row.get('creation_cost') == creation_cost(row, complete=True), 'Changed order creation evidence')
             if data['experiment'] in ASSIST_PAIRS:
                 require(row.get('live_capture') == live_capture(row, data['assist_enabled']), 'Invalid live capture evidence')
             if data['experiment'] in INDEX_PAIRS:
@@ -424,6 +507,8 @@ class EventTrial(WalletCapacityCheckout):
             self.data['omit_eviction'] = profile == 'omit'
         if suite in COMPAT_PAIRS:
             self.data['compatibility_workers'] = 1 if profile == 'compact' else 8
+        if suite in ORDER_PAIRS:
+            self.data['create_settings'] = order_settings(profile)
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -472,6 +557,10 @@ class EventTrial(WalletCapacityCheckout):
                 options.append('--mall.order.kafka.compatibility-workers=' + str(self.data['compatibility_workers']))
             if self.experiment in ASSIST_PAIRS:
                 options.extend(capture_options(self.data['assist_enabled']))
+            if self.experiment in ORDER_PAIRS:
+                settings = self.data['create_settings']
+                options.extend(['--mall.order.kafka-durable.fetch-wait-ms=' + str(settings['wait_ms']),
+                                '--mall.order.kafka-durable.group-offsets=' + str(settings['group_offsets']).lower()])
         if self.experiment in (*FETCH_PAIRS, *PAYMENT_PAIRS) and service == 'coupon':
             options.extend(self.data['coupon_flags'])
             if self.experiment in INDEX_PAIRS:
@@ -527,6 +616,8 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_order_counters(self, payload):
         values = super().observed_order_counters(payload)
+        if self.experiment in ORDER_PAIRS:
+            values.update(cloud_background.durable_counters(payload, **self.data['create_settings']))
         if self.experiment in ASSIST_PAIRS:
             enabled = self.data['assist_enabled']
             require(lab.value(payload, 'mall_order_payment_capture_assist_enabled') == int(enabled)
@@ -584,6 +675,8 @@ class EventTrial(WalletCapacityCheckout):
         qualified = self.data['passed']
         self.data['passed'] = False
         for row in self.data['stages']:
+            if self.experiment in ORDER_PAIRS:
+                row['creation_cost'] = creation_cost(row)
             if self.experiment in ASSIST_PAIRS:
                 row['live_capture'] = live_capture(row, self.data['assist_enabled'])
             if self.experiment in INDEX_PAIRS:
@@ -606,6 +699,10 @@ class EventTrial(WalletCapacityCheckout):
             self.phase('order topic isolation check')
             self.data['end_offsets'] = cloud_background.observe_offsets(
                 self.name, sum(row['final_counts']['orders'] for row in self.data['stages']))
+            if self.experiment in ORDER_PAIRS:
+                self.data['group_positions'] = final_order_positions(self.name, self.data['end_offsets']['current'])
+                require(self.data['group_positions'] == self.data['end_offsets']['current'],
+                        'Durable order consumer has not drained')
         self.data['reconciled'] = True
         if self.experiment == CPU_SAMPLE:
             self.sample_checkout()

@@ -1,3 +1,4 @@
+import math
 import re
 
 from cloud_checkout import GROUP, TOPIC, assignments, check_host, execute, require
@@ -5,6 +6,13 @@ from cloud_checkout import GROUP, TOPIC, assignments, check_host, execute, requi
 
 GROUPS = {'legacy': 'order-seckill-consumer-group', 'sql': 'order-admission-v2-group', 'current': GROUP}
 TOPICS = {'legacy': 'seckill-topic', 'sql': 'seckill-admission-v2', 'current': TOPIC}
+DURABLE_SIZES = ('one', 'small', 'medium', 'full', 'large')
+DURABLE_COUNTERS = (
+    ('batched_orders', 'mall_order_kafka_durable_batched_orders_total'),
+    ('created_batches', 'mall_order_kafka_durable_created_batches_total'),
+    ('segment_fallbacks', 'mall_order_kafka_durable_segment_fallbacks_total'),
+    ('batch_deadlock_retries', 'mall_order_kafka_durable_batch_deadlock_retries_total'),
+)
 
 
 def settings(extended):
@@ -95,3 +103,125 @@ def stage(row, compatibility=8):
     if row['kind'] == 'probe':
         require(all(group['fetch'] > 0 for group in totals.values()), 'Missing consumer fetch activity')
     return totals
+
+
+def _parse_int(token, message):
+    require(not token.startswith('-'), message)
+    try:
+        value = float(token)
+    except ValueError as err:
+        raise RuntimeError(message) from err
+    require(math.isfinite(value) and value.is_integer() and value >= 0, message)
+    return int(value)
+
+
+def _split_labelled(line, message):
+    _, rest = line.split('{', 1)
+    require('}' in rest, message)
+    labels, tail = rest.rsplit('}', 1)
+    tokens = tail.split()
+    require(len(tokens) == 1, message)
+    return labels, _parse_int(tokens[0], message)
+
+
+def _scalar_metric(lines, name):
+    found = None
+    for line in lines:
+        if line.startswith(name + '{'):
+            labels, value = _split_labelled(line, 'Invalid durable metric: ' + name)
+            require(not re.search(r'\b(?:topic|partition|client_id|size)="', labels), 'Polluted durable metric: ' + name)
+        elif line.startswith(name + ' '):
+            tokens = line.split()
+            require(len(tokens) == 2, 'Invalid durable metric: ' + name)
+            value = _parse_int(tokens[1], 'Invalid durable metric: ' + name)
+        else:
+            continue
+        require(found is None, 'Duplicate durable metric: ' + name)
+        found = value
+    require(found is not None, 'Missing durable metric: ' + name)
+    return found
+
+
+def _client_series(lines, metric, client, ids, required):
+    values = {}
+    for line in lines:
+        if line.startswith(metric + ' '):
+            raise RuntimeError('Unlabelled consumer metric: ' + metric)
+        if not line.startswith(metric + '{'):
+            continue
+        _, rest = line.split('{', 1)
+        require('}' in rest, 'Invalid consumer metric: ' + metric)
+        labels, tail = rest.rsplit('}', 1)
+        if re.search(r'\btopic="', labels):
+            continue
+        match = client.search(labels)
+        if not match:
+            continue
+        require(not re.search(r'\bpartition="', labels) and len(re.findall(r'\bclient_id="', labels)) == 1,
+                'Polluted consumer metric: ' + metric)
+        tokens = tail.split()
+        require(len(tokens) == 1, 'Invalid consumer metric: ' + metric)
+        cid = match[1]
+        require(cid in ids and cid not in values, 'Unexpected or duplicate consumer metric: ' + metric)
+        values[cid] = _parse_int(tokens[0], 'Invalid consumer metric: ' + metric)
+    if required or values:
+        require(values.keys() == ids, 'Missing durable consumer metric: ' + metric)
+    return values
+
+
+def durable_counters(payload, wait_ms, group_offsets):
+    require(isinstance(payload, str), 'Invalid metrics payload')
+    require(type(wait_ms) is int and wait_ms in (0, 80), 'Invalid durable fetch wait setting')
+    require(isinstance(group_offsets, (bool, int)) and int(group_offsets) in (0, 1),
+            'Invalid durable group offsets setting')
+    lines = payload.splitlines()
+    require(_scalar_metric(lines, 'mall_order_kafka_durable_listener_fetch_wait_ms') == wait_ms,
+            'Unexpected durable listener fetch wait setting')
+    require(_scalar_metric(lines, 'mall_order_kafka_durable_group_offsets') == int(group_offsets),
+            'Unexpected durable group offsets setting')
+    require(_scalar_metric(lines, 'mall_order_kafka_durable_segment_limit') == 16,
+            'Unexpected durable segment limit setting')
+    owned = assignments(payload, GROUP)
+    require(owned == [1] * 8, 'Unexpected durable consumer partition assignment')
+    client = re.compile(r'\bclient_id="consumer-' + re.escape(GROUP) + r'-(\d+)"')
+    ids = set()
+    for line in lines:
+        if not line.startswith('kafka_consumer_coordinator_assigned_partitions{'):
+            continue
+        _, rest = line.split('{', 1)
+        if '}' not in rest:
+            continue
+        labels, _ = rest.rsplit('}', 1)
+        match = client.search(labels)
+        if not match:
+            continue
+        require(not re.search(r'\b(?:topic|partition)="', labels) and len(re.findall(r'\bclient_id="', labels)) == 1,
+                'Polluted durable consumer assignment')
+        ids.add(match[1])
+    require(len(ids) == 8, 'Unexpected durable consumer partition assignment')
+    buckets = {}
+    metric = 'mall_order_kafka_durable_listener_batches_total'
+    for line in lines:
+        if line.startswith(metric + ' '):
+            raise RuntimeError('Missing durable listener batch size label')
+        if not line.startswith(metric + '{'):
+            continue
+        labels, value = _split_labelled(line, 'Invalid durable listener batch counter')
+        require(not re.search(r'\b(?:topic|partition|client_id)="', labels), 'Polluted durable listener batch counter')
+        sizes = re.findall(r'\bsize="([^"]*)"', labels)
+        require(len(sizes) == 1 and sizes[0] in DURABLE_SIZES and sizes[0] not in buckets,
+                'Invalid or duplicate durable listener batch size')
+        buckets[sizes[0]] = value
+    require(len(buckets) == len(DURABLE_SIZES), 'Missing durable listener batch counters')
+    result = {f'durable_listener_{size}': buckets[size] for size in DURABLE_SIZES}
+    for key, name in DURABLE_COUNTERS:
+        result['durable_' + key] = _scalar_metric(lines, name)
+    commits = _client_series(lines, 'kafka_consumer_coordinator_commit_total', client, ids, True)
+    records = _client_series(lines, 'kafka_consumer_fetch_manager_records_consumed_total', client, ids, True)
+    commit_ns = _client_series(lines, 'kafka_consumer_commit_sync_time_ns_total', client, ids, False)
+    for cid in sorted(ids, key=int):
+        result['durable_commits_' + cid] = commits[cid]
+        result['durable_records_' + cid] = records[cid]
+        if commit_ns:
+            result['durable_commit_ns_' + cid] = commit_ns[cid]
+    return result

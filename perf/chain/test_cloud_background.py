@@ -110,3 +110,100 @@ class BackgroundTests(unittest.TestCase):
         delta.pop('consumer_current_fetch_4')
         with self.assertRaises(RuntimeError):
             background.stage(row)
+
+    @staticmethod
+    def durable_payload(wait_ms=80, group_offsets=True, commit_ns=True, ids=range(1, 9)):
+        lines = [
+            f'mall_order_kafka_durable_listener_fetch_wait_ms {wait_ms}.0',
+            f'mall_order_kafka_durable_group_offsets {int(group_offsets)}.0',
+            'mall_order_kafka_durable_segment_limit 16.0',
+            'mall_order_kafka_durable_batched_orders_total 120.0',
+            'mall_order_kafka_durable_created_batches_total 15.0',
+            'mall_order_kafka_durable_segment_fallbacks_total 2.0',
+            'mall_order_kafka_durable_batch_deadlock_retries_total 1.0',
+        ]
+        for idx, size in enumerate(background.DURABLE_SIZES, 1):
+            lines.append(f'mall_order_kafka_durable_listener_batches_total{{size="{size}",}} {idx * 10}.0')
+        for other in (background.GROUPS['legacy'], background.GROUPS['sql'], background.GROUP + '-dlq'):
+            tags = f'client_id="consumer-{other}-0",'
+            lines.extend([
+                f'kafka_consumer_coordinator_assigned_partitions{{{tags}}} 1.0',
+                f'kafka_consumer_coordinator_commit_total{{{tags}}} 99.0',
+                f'kafka_consumer_fetch_manager_records_consumed_total{{{tags}}} 888.0',
+                f'kafka_consumer_commit_sync_time_ns_total{{{tags}}} 77777.0',
+            ])
+        for cid in ids:
+            tags = f'client_id="consumer-{background.GROUP}-{cid}",'
+            lines.extend([
+                f'kafka_consumer_coordinator_assigned_partitions{{{tags}}} 1.0',
+                f'kafka_consumer_coordinator_commit_total{{{tags}}} {cid * 3}.0',
+                f'kafka_consumer_fetch_manager_records_consumed_total{{{tags}}} {cid * 15}.0',
+                f'kafka_consumer_fetch_manager_records_consumed_total{{{tags}topic="{background.TOPIC}",}} 999.0',
+            ])
+            if commit_ns:
+                ns = '1.5e6' if cid == 1 else f'{cid * 100000}.0'
+                lines.append(f'kafka_consumer_commit_sync_time_ns_total{{{tags}}} {ns}')
+        return '\n'.join(lines)
+
+    def test_durable_counters_reads_assigned_group_with_optional_commit_ns(self):
+        raw = self.durable_payload(wait_ms=80, group_offsets=True, commit_ns=True)
+        got = background.durable_counters(raw, 80, True)
+        self.assertEqual(got, background.durable_counters(raw, 80, 1))
+        self.assertEqual(33, len(got))
+        self.assertTrue(all(k.startswith('durable_') and type(v) is int for k, v in got.items()))
+        self.assertEqual(
+            dict(durable_listener_one=10, durable_listener_small=20, durable_listener_medium=30,
+                 durable_listener_full=40, durable_listener_large=50, durable_batched_orders=120,
+                 durable_created_batches=15, durable_segment_fallbacks=2, durable_batch_deadlock_retries=1),
+            {k: got[k] for k in got if not k.startswith(('durable_commits_', 'durable_records_', 'durable_commit_ns_'))},
+        )
+        self.assertEqual(sum(cid * 3 for cid in range(1, 9)),
+                         sum(v for k, v in got.items() if k.startswith('durable_commits_')))
+        self.assertEqual(sum(cid * 15 for cid in range(1, 9)),
+                         sum(v for k, v in got.items() if k.startswith('durable_records_')))
+        self.assertEqual(1500000, got['durable_commit_ns_1'])
+        self.assertEqual(800000, got['durable_commit_ns_8'])
+
+        without_ns = background.durable_counters(self.durable_payload(0, False, False), 0, False)
+        self.assertEqual(25, len(without_ns))
+        self.assertFalse(any(k.startswith('durable_commit_ns_') for k in without_ns))
+
+    def test_durable_counters_rejects_mismatch_missing_duplicate_negative_and_pollution(self):
+        raw = self.durable_payload(wait_ms=80, group_offsets=True, commit_ns=True)
+        for wait_ms, offsets in ((-1, True), (20, True), (101, True), (True, True), (80, 2), (0, True), (80, False)):
+            with self.assertRaises(RuntimeError):
+                background.durable_counters(raw, wait_ms, offsets)
+        lines = raw.splitlines()
+        ns_line = next(line for line in lines if line.startswith('kafka_consumer_commit_sync_time_ns_total{')
+                       and background.GROUP + '-8"' in line)
+        rec_line = next(line for line in lines if line.startswith('kafka_consumer_fetch_manager_records_consumed_total{')
+                        and background.GROUP + '-1"' in line and 'topic="' not in line)
+        commit_line = next(line for line in lines if line.startswith('kafka_consumer_coordinator_commit_total{')
+                           and background.GROUP + '-1"' in line)
+        bad_payloads = (
+            raw.replace('segment_limit 16.0', 'segment_limit 32.0', 1),
+            raw.replace('mall_order_kafka_durable_group_offsets 1.0\n', '', 1),
+            raw + '\nmall_order_kafka_durable_segment_limit 16.0',
+            raw.replace('size="large",} 50.0', 'size="extra",} 50.0', 1),
+            raw + '\nmall_order_kafka_durable_listener_batches_total{size="one",} 10.0',
+            raw + '\nmall_order_kafka_durable_listener_batches_total 1.0',
+            raw.replace('mall_order_kafka_durable_batched_orders_total 120.0\n', '', 1),
+            raw + '\nmall_order_kafka_durable_created_batches_total 15.0',
+            raw.replace('segment_fallbacks_total 2.0', 'segment_fallbacks_total -1.0', 1),
+            raw.replace('batch_deadlock_retries_total 1.0', 'batch_deadlock_retries_total 1.5', 1),
+            raw.replace('batched_orders_total 120.0', 'batched_orders_total{topic="x",} 120.0', 1),
+            raw.replace(f'consumer-{background.GROUP}-1",}} 1.0', f'consumer-{background.GROUP}-1",}} 2.0', 1),
+            raw.replace(f'consumer-{background.GROUP}-1",}} 1.0',
+                        f'consumer-{background.GROUP}-1",topic="x",}} 1.0', 1),
+            raw + '\n' + commit_line,
+            raw.replace(rec_line, rec_line.replace('15.0', '-1.0'), 1),
+            raw.replace(rec_line + '\n', '', 1),
+            raw + f'\nkafka_consumer_coordinator_commit_total{{client_id="consumer-{background.GROUP}-99",}} 1.0',
+            raw + '\nkafka_consumer_coordinator_commit_total 1.0',
+            raw.replace(rec_line, rec_line.replace('",}', '",partition="0",}'), 1),
+            raw.replace(ns_line, '', 1),
+            raw.replace(ns_line, ns_line.replace('800000.0', 'NaN'), 1),
+        )
+        for bad in bad_payloads:
+            with self.assertRaises(RuntimeError):
+                background.durable_counters(bad, 80, True)

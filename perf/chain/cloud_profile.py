@@ -41,6 +41,8 @@ FENCE_PHASES = ('redis_run_id', 'fence_pre_lock_wait', 'fence_pre_sync', 'min_se
 TIMERS = {
     FENCE_TIMER: ('flow', 'stage', 'outcome'),
     'mall_order_kafka_durable_batch_phase': ('phase',),
+    'mall_order_kafka_durable_record_to_listener': ('clock',),
+    'mall_order_kafka_durable_listener_to_commit': (),
     CHECKOUT_PHASE_TIMER: ('phase',),
     'mall_gateway_payment_stage': ('phase',),
     'mall_gateway_payment_detail': ('phase',),

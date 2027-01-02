@@ -181,6 +181,8 @@ class EventComparisonTest(unittest.TestCase):
                     t.data['compatibility_workers'] = 1 if arm == 'compact' else 8
                 if suite in pair.ASSIST_PAIRS:
                     t.data['assist_enabled'] = arm == 'assist'
+                if suite in pair.ORDER_PAIRS:
+                    t.data['create_settings'] = pair.order_settings(arm)
                 with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
                     order = t.service_options('order', 'order', 23183)
                     gateway = t.service_options('gateway', 'gateway', 23180)
@@ -195,6 +197,11 @@ class EventComparisonTest(unittest.TestCase):
                                            '--mall.order.payment.guarded-batches=' + flag,
                                            '--mall.order.payment.capture-workers=' + ('2' if arm == 'assist' else '1'),
                                            '--mall.order.payment.capture-assist=' + flag])
+                if suite in pair.ORDER_PAIRS:
+                    wait = 80 if arm == 'fill' else 0
+                    offset = 'true' if arm == 'offset' else 'false'
+                    expected_order.extend([f'--mall.order.kafka-durable.fetch-wait-ms={wait}',
+                                           f'--mall.order.kafka-durable.group-offsets={offset}'])
                 self.assertEqual(expected_order, order[:-1])
                 self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm == 'reuse').lower(), order[-1])
                 expected_flags = ['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()]
@@ -248,6 +255,49 @@ class EventComparisonTest(unittest.TestCase):
                         trial.check_affinity()
         with self.assertRaises(RuntimeError):
             pair.expected_affinity(dict(services='0,1,2', client='2'), True)
+
+    def test_order_profiles_change_only_one_policy_per_pair(self):
+        for suites, treatment in ((pair.ORDER_FETCH, 'fill'), (pair.ORDER_OFFSET, 'offset')):
+            self.assertEqual(('baseline', treatment), pair.PROFILES[suites[0]])
+            self.assertEqual((treatment, 'baseline'), pair.PROFILES[suites[1]])
+        with self.assertRaises(RuntimeError):
+            pair.order_settings('assist')
+
+    def test_final_order_positions_require_all_partitions_and_empty_uncommitted_logs(self):
+        ends = [0, 0, 1, 2, 4, 5, 7, 8]
+        rows = [f'{pair.lab.GROUP} {pair.lab.TOPIC} {i} {n} {n} 0 client' for i, n in enumerate(ends)]
+        prefix = f'{pair.lab.GROUP} {pair.lab.TOPIC} '
+        rows[0] = prefix + '0 - 0 - client'
+        self.assertEqual(ends, pair.order_positions('\n'.join(rows), ends))
+        for bad in (rows[1:], rows + [rows[1]], rows[:-1] + [prefix + '7 7 8 1 client'],
+                    rows[:-1] + [prefix + '7 - 8 - client'], rows[:-1] + [prefix + '7 9 9 0 client']):
+            with self.assertRaises(RuntimeError):
+                pair.order_positions('\n'.join(bad), ends)
+
+    def test_order_transactions_listener_calls_and_offset_commits_are_independent(self):
+        delta = dict(durable_created_batches=1, durable_batched_orders=3,
+                     durable_segment_fallbacks=0, durable_batch_deadlock_retries=0)
+        for size in ('one', 'small', 'medium', 'full', 'large'):
+            delta['durable_listener_' + size] = int(size in ('one', 'small'))
+        for i in range(8):
+            delta['consumer_current_fetch_' + str(i)] = 10
+            delta['durable_commits_' + str(i)] = int(i == 0)
+            delta['durable_records_' + str(i)] = 4 if i == 0 else 0
+        row = dict(delta=delta, final_counts=dict(orders=4), planned=4, verified_payments=4,
+                   timers=dict(order={'mall_order_kafka_durable_listener_to_commit': dict(count=4, mean_ms=9.5),
+                                      'mall_order_db_connection_commit:create:ok': dict(count=2)}),
+                   sql_statements={'mall_order:INSERT:seckill_order': dict(count=2)})
+        values = pair.creation_cost(row, complete=True)
+        self.assertEqual((4, 2, 2, 1, 3), tuple(values[key] for key in
+                         ('created', 'listener_calls', 'commits', 'offset_commits', 'batched')))
+        self.assertIsNone(values['commit_ns'])
+        for bad in (dict(durable_batched_orders=5), dict(durable_commits_1=-1), dict(durable_records_0=2),
+                    dict(durable_listener_full=1), dict(durable_commit_ns_1=20)):
+            with self.assertRaises(RuntimeError):
+                pair.creation_cost(row | dict(delta=delta | bad), complete=True)
+        del delta['durable_records_7']
+        with self.assertRaises(RuntimeError):
+            pair.creation_cost(row)
 
     def test_only_broker_compilation_changes_and_all_three_processes_are_verified(self):
         flags = pair.lab.compilation_flags('smoke')

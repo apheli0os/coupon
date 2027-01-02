@@ -30,8 +30,11 @@ SHARE_PAIRS = ('component-event-share', 'component-event-share-reverse')
 COMPAT_PAIRS = ('component-event-compat', 'component-event-compat-reverse')
 ASSIST_PAIRS = ('component-event-assist', 'component-event-assist-reverse')
 BROKER_PAIRS = ('component-event-broker', 'component-event-broker-reverse')
+ORDER_FETCH = ('component-event-order-fetch', 'component-event-order-fetch-reverse')
+ORDER_OFFSET = ('component-event-order-offset', 'component-event-order-offset-reverse')
+ORDER_PAIRS = (*ORDER_FETCH, *ORDER_OFFSET)
 PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS, *SUBMIT_PAIRS, *INDEX_PAIRS, *SHARE_PAIRS, *COMPAT_PAIRS,
-                 *ASSIST_PAIRS, *BROKER_PAIRS)
+                 *ASSIST_PAIRS, *BROKER_PAIRS, *ORDER_PAIRS)
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -51,7 +54,7 @@ def resolve_batch_profile():
 
 def batch_profile_options(profile, service):
     require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded', 'hold',
-                        'local', 'omit', 'shared', 'compact', 'assist', 'broker-c1'),
+                        'local', 'omit', 'shared', 'compact', 'assist', 'broker-c1', 'fill', 'offset'),
             'Unsupported checkout batch profile')
     if service == 'order':
         return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack')).lower()]

@@ -1147,7 +1147,9 @@ class Runner:
                                            'component-event-share-reverse', 'component-event-compat',
                                            'component-event-compat-reverse', 'component-event-assist',
                                            'component-event-assist-reverse', 'component-event-broker',
-                                           'component-event-broker-reverse'):
+                                           'component-event-broker-reverse', 'component-event-order-fetch',
+                                           'component-event-order-fetch-reverse', 'component-event-order-offset',
+                                           'component-event-order-offset-reverse'):
             record_service_cost(result, service_start, end_services, clk, elapsed)
         result['observed_compiler_cpu_ms'] = {}
         for service, app in self.apps.items():
