@@ -1040,7 +1040,7 @@ class KafkaBacklogGuardTest {
         var timestampCalls = new AtomicInteger();
         var queriedEarliest = new java.util.ArrayList<Set<TopicPartition>>();
         var queriedTimestamps = new java.util.ArrayList<Set<TopicPartition>>();
-        when(admin.listOffsets(anyMap())).thenAnswer(call -> {
+        doAnswer(call -> {
             Map<TopicPartition, OffsetSpec> request = call.getArgument(0);
             var spec = request.values().iterator().next();
             boolean timestampRead = spec instanceof OffsetSpec.TimestampSpec;
@@ -1065,7 +1065,7 @@ class KafkaBacklogGuardTest {
                 results.put(partition, KafkaFuture.completedFuture(new ListOffsetsResultInfo(offset, 0, Optional.empty())));
             });
             return new ListOffsetsResult(results);
-        });
+        }).when(admin).listOffsets(anyMap());
         KafkaBacklogGuard guard;
         try (var factory = mockStatic(Admin.class)) {
             factory.when(() -> Admin.create(anyMap())).thenReturn(admin);

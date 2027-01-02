@@ -80,7 +80,7 @@ class KafkaConfigTest {
                     assertNull(context.getStartupFailure());
                     var factory = context.getBean("kafkaDurableCancelListenerFactory",
                             org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory.class);
-                    assertEquals(1, factory.getConcurrency());
+                    assertEquals(1, factory.createContainer("cancel-topic").getConcurrency());
                 });
         var config = new KafkaConfig();
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,

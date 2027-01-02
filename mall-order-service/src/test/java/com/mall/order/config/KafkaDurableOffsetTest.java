@@ -199,7 +199,7 @@ class KafkaDurableOffsetTest {
                 .run(context -> {
                     assertThat(context.getStartupFailure()).isNull();
                     var factory = context.getBean("dlqKafkaListenerContainerFactory", ConcurrentKafkaListenerContainerFactory.class);
-                    assertEquals(1, factory.getConcurrency());
+                    assertEquals(1, factory.createContainer("dlq-topic").getConcurrency());
                 });
         var config = new KafkaConfig();
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
