@@ -413,6 +413,12 @@ class WalletCheckout(lab.Runner):
         driver_suite = TRADE if self.is_trade() else os.environ['SUITE']
         return env | {k: os.environ[k] for k in keys} | dict(SUITE=driver_suite, CHECKOUT_REDIS_ISSUANCE='true')
 
+    def expected_wallet_assignment(self):
+        return WALLET_ASSIGNMENT
+
+    def expected_sales_assignment(self):
+        return SALES_ASSIGNMENT
+
     def ready(self):
         if not super().ready():
             return False
@@ -427,9 +433,9 @@ class WalletCheckout(lab.Runner):
         self.data['partition_config'] = gauges
         expected_priority = lab.PRIORITY_MODES[self.data['payment_priority']]
         extra = dict(
-            wallet_assignments=int(self.data['wallet_assignment'] == WALLET_ASSIGNMENT),
+            wallet_assignments=int(self.data['wallet_assignment'] == self.expected_wallet_assignment()),
             order_assignments=int(self.data['order_assignment'] == ORDER_ASSIGNMENT),
-            sales_assignments=int(self.data['sales_assignment'] == SALES_ASSIGNMENT),
+            sales_assignments=int(self.data['sales_assignment'] == self.expected_sales_assignment()),
             partitions=int(matched_partitions),
             order_covered=lab.value(gateway, 'mall_gateway_delivery_covered', f'group="{lab.GROUP}"'),
             sales_covered=lab.value(gateway, 'mall_gateway_delivery_covered', f'group="{SALES_GROUP}"'),
@@ -544,7 +550,8 @@ class WalletCheckout(lab.Runner):
         require(lab.value(seckill, 'mall_seckill_kafka_durable_activity_partitions') == self.lanes
                 and lab.value(seckill, 'mall_seckill_kafka_durable_topic_partitions') == TOPIC_PARTITIONS,
                 'Unexpected seckill activity partition setting')
-        require(lab.assignments(seckill, SALES_GROUP) == SALES_ASSIGNMENT, 'Sales partition assignments changed')
+        require(lab.assignments(seckill, SALES_GROUP) == self.expected_sales_assignment(),
+                'Sales partition assignments changed')
         if self.is_trade():
             counts.update(cloud_paths.quote_counters(seckill, True, ('issued',)))
             counts.update(cloud_paths.first_signal_counters(seckill))

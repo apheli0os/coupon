@@ -118,4 +118,12 @@ DisjointPartitionState ==
     \A p1, p2 \in Lanes : p1 # p2 =>
         /\ ({w.buyer : w \in winners[p1]} \cap {w.buyer : w \in winners[p2]}) = {}
         /\ ({w.slot : w \in winners[p1]} \cap {w.slot : w \in winners[p2]}) = {}
+
+CredentialPreservesOwnership ==
+    \A p \in Lanes : \A w \in winners[p] :
+        /\ w.buyer \in Buyers
+        /\ w.slot \in Slots
+        /\ w.ver >= 1
+        /\ BuyerLane(w.buyer) = p
+        /\ SlotLane(w.slot) = p
 ====

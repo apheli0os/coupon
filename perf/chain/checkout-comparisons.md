@@ -129,6 +129,12 @@ Verify the pooled client, direct bind and cached active-flag gauges and counters
 
 Verify local submit, scoped submit, omitted wallet eviction, guarded redemption and fast sales gauges and counters on each clean stage. Compare `bind_entry`/`bind_unlock`/`pay_entry`/`pay_unlock`, gateway `redis_decision`, coupon/seckill SQL counts, per-service CPU, checkout/payment P99 and full accounting conservation across matched clean tiers. Remove the overrides to restore default behavior.
 
+## Lean consumer concurrency, background polling and outbox reuse
+
+`component-event-lean-poll` and its `-reverse` variant stack the fast-crypto, Kafka polling, order fast-path and low-write settings on both arms and isolate consumer/poller convergence alongside outbox reuse and combined acknowledgments: `spring.kafka.listener.concurrency=1` on the coupon and seckill services (keeping full partition coverage across all groups while consolidating consumer threads and enlarging batch writes), `mall.order.kafka.isolated-concurrency=1`, `mall.order.payment.merchant-workers=1`, `mall.seckill.admission-poll-ms=2000`, `mall.order.outbox-poll-ms=500`, `mall.coupon.redis-wallet.recovery-ms=1000`, `mall.order.outbox-reuse-created-ack=true`, and `mall.order.outbox-combined-ack=true`.
+
+Verify partition assignments for wallet, sales, merchant posting and coupon paid groups (`[2]`, `[16]`, `[8]`, `[8]` on treatment vs `[1, 1]`, `[4, 4, 4, 4]`, `[4, 4]`, `[4, 4]` on control) together with outbox reuse and combined-ack gauges on each clean stage. Compare three-broker Kafka CPU, `seckill_admission_receipt` and outbox SQL counts, commit counts, checkout/payment P99 and full accounting conservation across matched clean tiers. Remove the overrides to restore default behavior.
+
 ## Merchant posting fetch
 
 `component-event-merchant` and `component-event-merchant-reverse` vary only `mall.order.payment.merchant-fetch-wait-ms` between 0 and 64 in opposite orders. Zero inherits the original consumer settings. A positive override through 100 ms requires merged polls and a merchant batch limit above one. It requests at least 4 KiB per broker fetch until the broker wait expires. Scheduling and processing can add further delay. The bound applies to fetching, not the time to post.
