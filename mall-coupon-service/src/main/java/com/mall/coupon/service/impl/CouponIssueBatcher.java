@@ -44,7 +44,7 @@ public final class CouponIssueBatcher {
     private DirectCouponWallet directWallet;
     private RedisCouponWallet redisWallet;
     private volatile int bucketCount = 1;
-    private int redisAdmissionLanes = 1;
+    private volatile int redisAdmissionLanes = 1;
     private Counter secondaryLaneEnqueued;
     private volatile long lingerNanos;
     private volatile boolean collectFirst;

@@ -435,6 +435,19 @@ class DirectWalletTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 trial.verify_catchup(row, 'catchup2p')
 
+    @patch.dict(trial.os.environ, SUITE='component-wallet-ramp')
+    def test_ramp_final_write_checks_timing_without_relaxing_the_cutoff(self):
+        for rate in (2000, 3000):
+            flush = dict(missing=1, outstanding=0, before_us=100, after_us=-15)
+            row = dict(rate=rate, seconds=30, planned=rate * 30, launched=rate * 30,
+                       writes=dict(boundary=dict(final_flush=flush)))
+            trial.verify_catchup(row, 'catchup2p')
+            for wrong in (dict(seconds=60), dict(rate=4000), dict(launched=rate * 30 - 1)):
+                with self.assertRaises(RuntimeError):
+                    trial.verify_catchup(row | wrong, 'catchup2p')
+            with patch.dict(trial.os.environ, SUITE='component-wallet-ladder'), self.assertRaises(RuntimeError):
+                trial.verify_catchup(row, 'catchup2p')
+
     def test_servlet_comparison_checks_live_workers_and_fixed_jdbc_pool_on_both_boundaries(self):
         for arm, workers in (('catchup2p', 128), ('wide2p', 256)):
             observed = dict(threads=workers, pool=16)

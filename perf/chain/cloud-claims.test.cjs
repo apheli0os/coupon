@@ -1409,3 +1409,82 @@ test('bounded catchup scales max_batch across 6000, 8000 and 10000 while keeping
     WALLET_ARM: 'redis', WALLET_PRECONNECT: '1536', WALLET_LADDER: 'bounded',
   }, 23181), /unexpected_pool_host/);
 });
+
+test('flush catchup is restricted to strict 30s 2000 and 3000 probes and records only boundary final_flush', async () => {
+  for (const [rate, seconds, fixedRate, available, explore] of [
+    [1000, 30, 1000, () => 64, false],
+    [4000, 30, 4000, () => 64, false],
+    [6000, 30, 6000, () => 64, false],
+    [2000, 15, 2000, () => 64, false],
+    [2000, 60, 2000, () => 64, false],
+    [3000, 15, 3000, () => 64, false],
+    [3000, 60, 3000, () => 64, false],
+    [2000, 30, null, () => 64, false],
+    [3000, 30, 3000, null, false],
+    [2000, 30, 2000, () => 64, true],
+  ]) {
+    await assert.rejects(drive(first, rate, seconds, '123', undefined, undefined, undefined, undefined,
+      true, 'tick', available, null, fixedRate, 1.5, explore, 'off', 'flush'), /invalid_catchup/);
+  }
+
+  for (const [rate, expectedMargin] of [[2000, 500], [3000, 333]]) {
+    const lastBuyer = first + rate * 30 - 1;
+    let okClock = 0;
+    const onTime = await drive(first, rate, 30, '123', async (user, path, key, write) => {
+      if (user === lastBuyer) process.nextTick(() => write(true));
+      else write(true);
+      return accepted(user);
+    }, () => okClock, async delay => { okClock += delay; }, async due => { okClock = due; },
+    true, 'tick', () => 64, null, rate, 1.5, false, 'off', 'flush');
+    assert.equal(onTime.stop, '');
+    assert.equal(onTime.samples.length, rate * 30);
+    assert.equal(onTime.writes.observed, rate * 30);
+    assert.equal(onTime.writes.early + onTime.writes.past_end, 0);
+    assert.equal(onTime.writes.catchup, undefined);
+    assert.deepEqual(onTime.writes.boundary.final_flush,
+      { missing: 1, outstanding: 0, before_us: expectedMargin, after_us: expectedMargin });
+
+    let lateClock = 0;
+    const lateWrite = await drive(first, rate, 30, '123', async (user, path, key, write) => {
+      if (user === lastBuyer) {
+        process.nextTick(() => {
+          lateClock = 30000.5;
+          write(true);
+        });
+      } else {
+        write(true);
+      }
+      return accepted(user);
+    }, () => lateClock, async delay => { lateClock += delay; }, async due => { lateClock = due; },
+    true, 'tick', () => 64, null, rate, 1.5, false, 'off', 'flush');
+    assert.equal(lateWrite.stop, 'scheduler');
+    assert.deepEqual(lateWrite.stop_at, { reason: 'late_write', remaining: 0, past_end: 1 });
+    assert.equal(lateWrite.writes.catchup, undefined);
+    assert.equal(lateWrite.writes.end_margin_us, -500);
+    assert.deepEqual(lateWrite.writes.boundary.final_flush,
+      { missing: 1, outstanding: 0, before_us: expectedMargin, after_us: -500 });
+  }
+
+  let clock = 0;
+  let jumped = false;
+  const legacyYields = await drive(first, 2000, 30, '123', async (user, path, key, write) => {
+    clock += 0.01;
+    write(true);
+    return accepted(user);
+  }, () => clock, async delay => {
+    if (!jumped && clock > 0) {
+      jumped = true;
+      clock += 40;
+      return;
+    }
+    if (clock >= 50) {
+      clock += 105;
+      return;
+    }
+    clock += delay;
+  }, undefined, true, 'tick', () => 64, null, 2000, 1.5, false, 'off', 'flush');
+  assert.equal(legacyYields.writes.catchup, undefined);
+  assert.equal(legacyYields.writes.boundary.final_flush, undefined);
+  assert.ok(legacyYields.writes.boundary.responseTurns >= 4);
+  assert.equal(legacyYields.stop_at.reason, 'late');
+});

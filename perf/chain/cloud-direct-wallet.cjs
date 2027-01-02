@@ -309,7 +309,9 @@ async function measure(args, arm, env = process.env, deps = {}) {
       : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock, transport, pause, env);
     const boundedCatchup = env.WALLET_CATCHUP === 'bounded'
       && (rate === 4000 || (['bounded', 'ramp'].includes(env.WALLET_LADDER) && ladderCatchupRates.has(rate)));
-    const catchupArgs = boundedCatchup ? ['bounded'] : [];
+    const flushCatchup = env.WALLET_CATCHUP === 'bounded' && env.WALLET_LADDER === 'ramp'
+      && (rate === 2000 || rate === 3000) && seconds === 30;
+    const catchupArgs = boundedCatchup ? ['bounded'] : flushCatchup ? ['flush'] : [];
     const result = await runDrive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
       true, 'tick', pool?.free ?? idleSockets, diagnostics, allowedRate, scale ? 1.5 : undefined,
       env.WALLET_SCHEDULE === 'explore' && rate === 4000,

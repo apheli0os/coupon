@@ -714,15 +714,29 @@ def verify_wallet_lanes(row, arm):
         require(observed > 0, 'Second admission lane unused')
 
 
+def verify_final_write(row, flush):
+    require(isinstance(flush, dict)
+            and all(type(flush.get(k)) is int for k in ('missing', 'outstanding', 'before_us', 'after_us'))
+            and 0 <= flush['outstanding'] <= flush['missing'] <= 1536 and flush['missing'] > 0
+            and flush['before_us'] >= flush['after_us']
+            and type(row.get('planned')) is int and row.get('launched') == row['planned']
+            and flush['missing'] <= row['launched'], 'Invalid final write turn')
+
+
 def verify_catchup(row, arm):
     writes = row['writes']
     observed = writes.get('catchup')
+    boundary = writes.get('boundary')
+    if isinstance(boundary, dict) and 'final_flush' in boundary:
+        require(os.getenv('SUITE') == 'component-wallet-ramp' and arm == 'catchup2p'
+                and row['rate'] in (2000, 3000) and row['seconds'] == 30 and 'exploration' not in writes,
+                'Unexpected ramp write turn')
+        verify_final_write(row, boundary['final_flush'])
     extension = os.environ.get('SUITE') in commit_clock.LADDERS and row['rate'] in (6000, 8000, 10000)
     if row['rate'] != 4000 and not extension:
         require(observed is None, 'Unexpected client catchup pacing')
         return
     bounded = arm in BOUNDED_ARMS
-    boundary = writes.get('boundary')
     require(isinstance(observed, dict) and 'exploration' not in writes
             and observed.get('policy') == ('bounded' if bounded else 'legacy')
             and type(observed.get('max_batch')) is int
@@ -735,13 +749,8 @@ def verify_catchup(row, arm):
             and observed['yields'] == boundary['responseTurns'],
             'Missing or inconsistent client catchup evidence')
     if 'final_flush' in observed:
-        flush = observed['final_flush']
-        require(bounded and isinstance(flush, dict)
-                and all(type(flush.get(k)) is int for k in ('missing', 'outstanding', 'before_us', 'after_us'))
-                and 0 <= flush['outstanding'] <= flush['missing'] <= 1536 and flush['missing'] > 0
-                and flush['before_us'] >= flush['after_us']
-                and type(row.get('planned')) is int and row.get('launched') == row['planned']
-                and flush['missing'] <= row['launched'], 'Invalid final write turn')
+        require(bounded, 'Invalid final write turn')
+        verify_final_write(row, observed['final_flush'])
 
 
 def verify_startup(row):

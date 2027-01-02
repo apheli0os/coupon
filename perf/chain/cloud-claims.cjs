@@ -293,8 +293,11 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   if (explore && !fixedProbe) throw new Error('invalid_exploration');
   if (!['off', 'observe', 'paced'].includes(firstPace) ||
       (firstPace !== 'off' && (!fixedProbe || explore || rate < 4000))) throw new Error('invalid_first_pace');
-  if (!['legacy', 'bounded'].includes(catchupPolicy) ||
-      (catchupPolicy === 'bounded' && (!fixedProbe || explore || !boundedCatchupRates.has(rate)))) throw new Error('invalid_catchup');
+  if (!['legacy', 'bounded', 'flush'].includes(catchupPolicy) ||
+      (catchupPolicy === 'bounded' && (!fixedProbe || explore || !boundedCatchupRates.has(rate))) ||
+      (catchupPolicy === 'flush' && (!fixedProbe || explore || ![2000, 3000].includes(rate) || seconds !== 30))) {
+    throw new Error('invalid_catchup');
+  }
   let paceStartup = firstPace === 'paced';
   const startupWindowMs = 100;
   const startupTransitionMs = 2;
@@ -533,12 +536,14 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     catchup.max_turn_ms = Math.max(catchup.max_turn_ms, milliseconds(Math.max(0, now() - turnStart)));
   }
   if (stop && timing) timing.close();
-  if (boundedCatchup && !stop && writes.observed < launched) {
+  if ((boundedCatchup || catchupPolicy === 'flush') && !stop && writes.observed < launched) {
     const missing = launched - writes.observed;
     const remaining = Math.floor((end - now()) * 1000);
     await new Promise(resolve => process.nextTick(resolve));
-    catchup.final_flush = { missing, outstanding: launched - writes.observed, before_us: remaining,
+    const flush = { missing, outstanding: launched - writes.observed, before_us: remaining,
       after_us: Math.floor((end - now()) * 1000) };
+    if (boundedCatchup) catchup.final_flush = flush;
+    else writes.boundary.final_flush = flush;
   }
   await Promise.all(pending);
   const cpu = process.cpuUsage(initialCpu);

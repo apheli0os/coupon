@@ -1343,10 +1343,11 @@ test('WALLET_LADDER bounded and ramp extend catchup2p through 6k, 8k and 10k whi
       },
     });
     await runRedisScaleSession(plan, row => published.push(row), ladderEnv, run, () => 0);
-    assert.deepEqual(observed, steps.map(([rate, seconds], index) => [
-      800000000 + index * 300000, rate, seconds, rate, 1.5, false,
-      rate >= 4000 ? 'observe' : 'off', rate >= 4000 ? 17 : 16, rate >= 4000 ? 'bounded' : 'legacy',
-    ]));
+    assert.deepEqual(observed, steps.map(([rate, seconds], index) => {
+      const policy = rate >= 4000 ? 'bounded' : mode === 'ramp' && [2000, 3000].includes(rate) ? 'flush' : 'legacy';
+      return [800000000 + index * 300000, rate, seconds, rate, 1.5, false,
+        rate >= 4000 ? 'observe' : 'off', policy === 'legacy' ? 16 : 17, policy];
+    }));
     assert.deepEqual(published.map(row => [row.writes.cohort, row.receipt_clock, row.http_trace.length]),
       plan.map((_, index) => [index, 'pending_only', 1]));
     assert.equal(new Set(published.map(row => row.template)).size, steps.length);
@@ -1406,7 +1407,7 @@ test('WALLET_LADDER bounded and ramp extend catchup2p through 6k, 8k and 10k whi
     GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_COMMIT_CLOCK: 'true', WALLET_KAFKA_PAIR: 'true',
   };
   const clockArgs = [];
-  for (const line of ['802400000 6000 30', '802700000 8000 30', '803000000 10000 15']) {
+  for (const line of ['801200000 2000 30', '801500000 3000 30', '802400000 6000 30', '802700000 8000 30', '803000000 10000 15']) {
     await measure(line.split(' '), 'redis', clockOnly, {
       setup: async () => ({ template: '100' }),
       prepareBuyers: () => () => 'tok',
@@ -1418,5 +1419,7 @@ test('WALLET_LADDER bounded and ramp extend catchup2p through 6k, 8k and 10k whi
       },
     });
   }
-  assert.deepEqual(clockArgs, [[6000, 16, 'observe'], [8000, 16, 'observe'], [10000, 16, 'observe']]);
+  assert.deepEqual(clockArgs, [
+    [2000, 16, 'off'], [3000, 16, 'off'], [6000, 16, 'observe'], [8000, 16, 'observe'], [10000, 16, 'observe'],
+  ]);
 });
