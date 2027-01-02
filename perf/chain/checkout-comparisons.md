@@ -135,6 +135,12 @@ Verify local submit, scoped submit, omitted wallet eviction, guarded redemption 
 
 Verify partition assignments for wallet, sales, merchant posting and coupon paid groups (`[2]`, `[16]`, `[8]`, `[8]` on treatment vs `[1, 1]`, `[4, 4, 4, 4]`, `[4, 4]`, `[4, 4]` on control) together with outbox reuse and combined-ack gauges on each clean stage. Compare three-broker Kafka CPU, `seckill_admission_receipt` and outbox SQL counts, commit counts, checkout/payment P99 and full accounting conservation across matched clean tiers. Remove the overrides to restore default behavior.
 
+## Non-blocking async batching (outbox, redemption and sales)
+
+`component-event-async-batch` and its `-reverse` variant keep buyer-facing concurrency fixed across both arms (`wallet [1, 1]`, `order-merchant-posting-v1 [4, 4]`, durable order `[1]*8`) while isolating batching on strictly non-blocking background paths: `mall.order.outbox-wake-delay-ms=100`, `mall.order.outbox-poll-ms=500`, `mall.order.outbox-combined-ack=true`, `mall.order.outbox-reuse-created-ack=true`, `mall.order.kafka.isolated-concurrency=1`, `mall.coupon.settlement.redemption-concurrency=1` with `100 ms / 8192 B` fetch batching, `mall.seckill.sales.concurrency=1` with `100 ms / 8192 B` fetch batching, `mall.seckill.admission-poll-ms=2000`, and `mall.coupon.redis-wallet.recovery-ms=1000`.
+
+Verify buyer-facing assignments stay `[1, 1]` and `[4, 4]` while async `seckill-sold-counter-group` and `coupon-order-paid-group` converge to `[16]` and `[8]` with `fetch_wait_ms=100` gauges on treatment. Compare MySQL commit totals, `seckill_admission_receipt` and outbox SQL counts, three-broker Kafka CPU, checkout/payment P99 and full accounting conservation across matched clean tiers. Remove the overrides to restore default behavior.
+
 ## Merchant posting fetch
 
 `component-event-merchant` and `component-event-merchant-reverse` vary only `mall.order.payment.merchant-fetch-wait-ms` between 0 and 64 in opposite orders. Zero inherits the original consumer settings. A positive override through 100 ms requires merged polls and a merchant batch limit above one. It requests at least 4 KiB per broker fetch until the broker wait expires. Scheduling and processing can add further delay. The bound applies to fetching, not the time to post.

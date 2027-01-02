@@ -82,5 +82,7 @@ ExactBatchOnly == [][
 ]_vars
 HealthyShardIndependent ==
   (shardAFailed /\ ((ShardB \ Blocked) \ handled # {})) => ENABLED BatchSettleShard(ShardB)
+BatchFetchPreservesBoundedProgress ==
+  handled \subseteq Rows \ Blocked /\ budget \in 0..RowsPerTick
 EventuallyHandled == <>(handled = Rows \ Blocked)
 ====

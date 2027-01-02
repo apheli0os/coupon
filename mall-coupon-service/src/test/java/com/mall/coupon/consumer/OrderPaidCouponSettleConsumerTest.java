@@ -3,11 +3,14 @@ package com.mall.coupon.consumer;
 import com.mall.common.message.OrderPaidMessage;
 import com.mall.coupon.service.CouponSettlementService;
 import com.mall.coupon.service.impl.GuardedCouponRedemption;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -76,5 +79,35 @@ class OrderPaidCouponSettleConsumerTest {
         verify(settlementService).settleByOrder("ORD-1", 1001L, 501L);
         verify(settlementService, never()).settleByOrder("ORD-2", 1001L, null);
         verify(settlementService, never()).settleByOrder(" ", 1001L, 502L);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void configuresOptionalRedemptionFetchBatchPropertiesWithValidation() {
+        var consumer = new OrderPaidCouponSettleConsumer(mock(CouponSettlementService.class));
+        assertArrayEquals(new String[0], consumer.redemptionFetchProperties());
+
+        var meters = new SimpleMeterRegistry();
+        ObjectProvider<MeterRegistry> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(meters);
+        try {
+            consumer.configureFetch(100, 0, provider);
+            assertArrayEquals(new String[]{"fetch.max.wait.ms=100", "fetch.min.bytes=8192"},
+                    consumer.redemptionFetchProperties());
+            assertEquals(100.0, meters.get("mall.coupon.settlement.redemption.fetch_wait_ms").gauge().value());
+
+            consumer.configureFetch(120, 4096, null);
+            assertArrayEquals(new String[]{"fetch.max.wait.ms=120", "fetch.min.bytes=4096"},
+                    consumer.redemptionFetchProperties());
+
+            consumer.configureFetch(0, 2048, null);
+            assertArrayEquals(new String[]{"fetch.min.bytes=2048"}, consumer.redemptionFetchProperties());
+
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureFetch(-1, 0, null));
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureFetch(501, 0, null));
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureFetch(0, -1, null));
+        } finally {
+            meters.close();
+        }
     }
 }

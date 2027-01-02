@@ -14,6 +14,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
@@ -431,6 +432,35 @@ class SeckillSoldConsumerTest {
         verify(admissions, times(2)).delivered(1, List.of("sql", "explicit", "legacy"));
         verify(admissions, times(2)).delivered(0, List.of("ordinary"));
         verify(mapper, never()).lockActivity(0);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void configuresOptionalSalesFetchBatchPropertiesWithValidation() {
+        assertArrayEquals(new String[0], consumer.salesFetchProperties());
+
+        var meters = new SimpleMeterRegistry();
+        ObjectProvider<MeterRegistry> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(meters);
+        try {
+            consumer.configureSalesFetch(100, 0, provider);
+            assertArrayEquals(new String[]{"fetch.max.wait.ms=100", "fetch.min.bytes=8192"},
+                    consumer.salesFetchProperties());
+            assertEquals(100.0, meters.get("mall.seckill.sales.fetch_wait_ms").gauge().value());
+
+            consumer.configureSalesFetch(80, 4096, null);
+            assertArrayEquals(new String[]{"fetch.max.wait.ms=80", "fetch.min.bytes=4096"},
+                    consumer.salesFetchProperties());
+
+            consumer.configureSalesFetch(0, 2048, null);
+            assertArrayEquals(new String[]{"fetch.min.bytes=2048"}, consumer.salesFetchProperties());
+
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureSalesFetch(-1, 0, null));
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureSalesFetch(501, 0, null));
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureSalesFetch(0, -1, null));
+        } finally {
+            meters.close();
+        }
     }
 
     private SeckillOrderMessage message(String id) {

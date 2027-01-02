@@ -72,6 +72,8 @@ ReadBound ==
     /\ (phase = "recheck" => rechecked /\ reads = 1 /\ answer = Empty /\ ~extended)
 Authoritative == answer = Empty \/ (answer = captured /\ current = captured[2] /\ reads \in 1..2 /\ committed)
 NoFalseWake == notified => committed
+OwnerReadIndependentOfAsyncSales ==
+    ownerRead => ((notified => committed) /\ (answer # Empty => committed /\ ~released))
 LocalWakeAfterCommit == [][ownerRead /\ ~notified /\ notified' => Commit /\ committed' /\ UNCHANGED answer]_vars
 NeverReadReleased == [][(Read /\ released) => answer' = Empty]_vars
 WrongEventIgnored == [][(\E k \in Keys \ {captured} : Wake(k)) => UNCHANGED <<phase, answer, notified, extended>>]_vars

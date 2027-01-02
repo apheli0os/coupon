@@ -12,6 +12,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -35,12 +36,17 @@ import java.util.TreeMap;
 @RequiredArgsConstructor
 public class SeckillSoldConsumer {
 
+    private static final int DEFAULT_BATCH_FETCH_MIN_BYTES = 8192;
+    private static final int MAX_BATCH_FETCH_WAIT_MS = 500;
+
     private final SeckillActivityMapper activities;
     private final AdmissionMapper admissions;
     private final AdmissionInventory inventory;
     private final TransactionOperations transactions;
     private OrderCreationSignals signals;
     private boolean fastInsert;
+    private volatile int fetchWaitMs;
+    private volatile int fetchMinBytes;
     private Counter fastBatches;
     private Counter fastRows;
     private Counter rereads;
@@ -62,6 +68,41 @@ public class SeckillSoldConsumer {
     }
 
     @Autowired(required = false)
+    void configureSalesFetch(
+            @Value("${mall.seckill.sales.fetch-wait-ms:0}") int waitMs,
+            @Value("${mall.seckill.sales.fetch-min-bytes:0}") int minBytes,
+            ObjectProvider<MeterRegistry> registries) {
+        if (waitMs < 0 || waitMs > MAX_BATCH_FETCH_WAIT_MS) {
+            throw new IllegalArgumentException("Sales fetch wait must be 0..500 ms");
+        }
+        if (minBytes < 0) {
+            throw new IllegalArgumentException("Sales fetch min bytes must be non-negative");
+        }
+        fetchWaitMs = waitMs;
+        fetchMinBytes = minBytes;
+        MeterRegistry registry = registries == null ? null : registries.getIfAvailable();
+        if (registry != null) {
+            registry.gauge("mall.seckill.sales.fetch_wait_ms", this, consumer -> consumer.fetchWaitMs);
+        }
+    }
+
+    public String[] salesFetchProperties() {
+        int waitMs = fetchWaitMs;
+        int minBytes = fetchMinBytes;
+        if (waitMs <= 0 && minBytes <= 0) {
+            return new String[0];
+        }
+        var options = new ArrayList<String>(2);
+        if (waitMs > 0) {
+            options.add("fetch.max.wait.ms=" + waitMs);
+            options.add("fetch.min.bytes=" + (minBytes > 0 ? minBytes : DEFAULT_BATCH_FETCH_MIN_BYTES));
+        } else {
+            options.add("fetch.min.bytes=" + minBytes);
+        }
+        return options.toArray(String[]::new);
+    }
+
+    @Autowired(required = false)
     void attachSignals(OrderCreationSignals signals) {
         this.signals = signals;
     }
@@ -73,7 +114,10 @@ public class SeckillSoldConsumer {
     }
 
     @KafkaListener(topics = "#{@purchaseGroups.creationTopics()}",
-            groupId = "#{@purchaseGroups.sales()}", containerFactory = "soldBatchListenerFactory")
+            groupId = "#{@purchaseGroups.sales()}",
+            concurrency = "${mall.seckill.sales.concurrency:${spring.kafka.listener.concurrency:4}}",
+            containerFactory = "soldBatchListenerFactory",
+            properties = "#{__listener.salesFetchProperties()}")
     public void onSoldBatch(List<SeckillOrderMessage> messages) {
         int validMessages = apply(messages, false);
         recordEntry(validMessages);
