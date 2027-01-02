@@ -93,6 +93,12 @@ Check `broker_compilers` against all three running processes. Read `broker_sched
 
 The topic retains eight partitions and eight consumers. Both arms use one coupon inventory authority, the same admission and payment settings, ordered batches and synchronous offsets. Compare verified order rows per database commit, listener wait, charge latency and successful throughput at matching clean rates. Reconcile the routed order records and all eight final group positions before interpreting results.
 
+## Kafka order message size and compression
+
+`component-event-order-codec` compares LZ4 and uncompressed producer batches on the seckill application. The `-reverse` variant starts uncompressed. Order and coupon producers retain their existing settings. Keep four activity partitions, three replicas, synchronous group commits, the original signing and acknowledgement policies, and the full buyer flow.
+
+After draining, the runner checks the first batch header of each populated durable order log segment and compares partition lengths on all three brokers. Divide bytes per replica by the sum of the eight final offsets on this initially empty topic. The ratio includes warmup and any retries. Segment lengths do not measure network or physical device writes. Check costs at matched clean inputs and retain LZ4 unless the benefits warrant additional bytes.
+
 ## Merchant posting fetch
 
 `component-event-merchant` and `component-event-merchant-reverse` vary only `mall.order.payment.merchant-fetch-wait-ms` between 0 and 64 in opposite orders. Zero inherits the original consumer settings. A positive override through 100 ms requires merged polls and a merchant batch limit above one. It requests at least 4 KiB per broker fetch until the broker wait expires. Scheduling and processing can add further delay. The bound applies to fetching, not the time to post.

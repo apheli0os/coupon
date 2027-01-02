@@ -7,6 +7,7 @@ from contextlib import ExitStack
 import cloud_background
 import cloud_checkout as lab
 import cloud_component
+import cloud_issuer_threads
 import cloud_paths
 import cloud_profile
 from cloud_checkout import require
@@ -15,7 +16,7 @@ from cloud_wallet_capacity import (
     ACK_PAIR, ASSIST_PAIRS, BROKER_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS,
     EVENT_PAIR, FETCH_PAIRS,
     HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, MERCHANT_PAIRS, ORDER_FETCH, ORDER_OFFSET, ORDER_PAIRS,
-    ORDER_WIDTH, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
+    ORDER_CODEC, ORDER_WIDTH, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
@@ -56,6 +57,8 @@ PROFILES = {
     ORDER_WIDTH[1]: ('singlelane', 'baseline'),
     MERCHANT_PAIRS[0]: ('baseline', 'merchant'),
     MERCHANT_PAIRS[1]: ('merchant', 'baseline'),
+    ORDER_CODEC[0]: ('baseline', 'uncompressed'),
+    ORDER_CODEC[1]: ('uncompressed', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -275,6 +278,9 @@ def validate_arms(control, trial):
         for arm in (control, trial):
             require(arm['create_settings'] == order_settings(arm['batch_profile'])
                     and arm['group_positions'] == arm['end_offsets']['current'], 'Missing final order group evidence')
+    if suite in ORDER_CODEC:
+        for arm, codec in ((control, 'lz4'), (trial, 'none')):
+            verify_order_segments(arm, codec)
     if suite in MERCHANT_PAIRS:
         for arm, wait in ((control, 0), (trial, 64)):
             require(arm.get('merchant_wait_ms') == wait and arm.get('merge_merchant_poll') is True
@@ -327,8 +333,19 @@ def validate_arms(control, trial):
                     'Incomplete idle consumer or topic offset evidence')
 
 
+def verify_order_segments(arm, codec):
+    evidence = arm['order_segments']
+    sizes = evidence['partition_bytes']
+    ends = arm['end_offsets']['current']
+    require(evidence['codec'] == arm['order_codec'] == codec and arm['partitions'] == 4
+            and evidence['partitions'] == len(sizes) == len(ends) == 8 and evidence['replicas'] == 3
+            and all(type(n) is int and n >= 0 and (n > 0) == (end > 0) for n, end in zip(sizes, ends))
+            and evidence['bytes_per_replica'] == sum(sizes) > 0
+            and evidence['total_bytes'] == 3 * sum(sizes), 'Unverified durable order encoding')
+
+
 def order_settings(profile):
-    require(profile in ('baseline', 'fill', 'offset', 'singlelane'), 'Unsupported order comparison')
+    require(profile in ('baseline', 'fill', 'offset', 'singlelane', 'uncompressed'), 'Unsupported order comparison')
     return dict(wait_ms=80 if profile == 'fill' else 0, group_offsets=profile == 'offset')
 
 
@@ -561,6 +578,8 @@ class EventTrial(WalletCapacityCheckout):
             self.record_samples = []
         if suite in MERCHANT_PAIRS:
             self.data['merchant_wait_ms'] = 64 if profile == 'merchant' else 0
+        if suite in ORDER_CODEC:
+            self.data['order_codec'] = 'none' if profile == 'uncompressed' else 'lz4'
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -603,6 +622,8 @@ class EventTrial(WalletCapacityCheckout):
 
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
+        if self.experiment in ORDER_CODEC and service == 'seckill':
+            options.append('--spring.kafka.producer.properties[compression.type]=' + self.data['order_codec'])
         if self.idle_pair and service == 'order':
             options.extend(self.data['background_order_flags'])
             if self.experiment in MERCHANT_PAIRS:
@@ -765,6 +786,9 @@ class EventTrial(WalletCapacityCheckout):
                 self.data['group_positions'] = final_order_positions(self.name, self.data['end_offsets']['current'])
                 require(self.data['group_positions'] == self.data['end_offsets']['current'],
                         'Durable order consumer has not drained')
+                if self.experiment in ORDER_CODEC:
+                    self.data['order_segments'] = cloud_issuer_threads.observe_order_segments(
+                        self.name, self.data['order_codec'], self.data['group_positions'])
         self.data['reconciled'] = True
         if self.experiment == CPU_SAMPLE:
             self.sample_checkout()

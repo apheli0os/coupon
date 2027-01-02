@@ -262,11 +262,35 @@ class EventComparisonTest(unittest.TestCase):
 
     def test_order_profiles_change_only_one_policy_per_pair(self):
         for suites, treatment in ((pair.ORDER_FETCH, 'fill'), (pair.ORDER_OFFSET, 'offset'),
-                                  (pair.ORDER_WIDTH, 'singlelane')):
+                                  (pair.ORDER_WIDTH, 'singlelane'), (pair.ORDER_CODEC, 'uncompressed')):
             self.assertEqual(('baseline', treatment), pair.PROFILES[suites[0]])
             self.assertEqual((treatment, 'baseline'), pair.PROFILES[suites[1]])
         with self.assertRaises(RuntimeError):
             pair.order_settings('assist')
+
+    def test_compression_override_is_isolated_to_seckill_and_verified_on_the_log(self):
+        baseline = pair.ORDER_CODEC[0]
+        with pair.ExitStack() as stack, patch.object(pair, 'require_mode'), \
+                patch.dict(pair.os.environ, GITHUB_SHA='revision'), \
+                patch.object(pair.os, 'sched_getaffinity', return_value={0, 1, 2, 3}, create=True):
+            flags = {}
+            for profile, codec in [('baseline', 'lz4'), ('uncompressed', 'none')]:
+                trial = pair.EventTrial(stack, profile, baseline)
+                flags[profile] = {}
+                for service in ('order', 'coupon', 'gateway', 'seckill'):
+                    options = trial.service_options(service, service, pair.lab.PORTS[service])
+                    if service == 'seckill':
+                        options.remove('--spring.kafka.producer.properties[compression.type]=' + codec)
+                    flags[profile][service] = options
+                evidence = dict(codec=codec, partitions=8, replicas=3, partition_bytes=[100, 0] * 4,
+                                bytes_per_replica=400, total_bytes=1200)
+                trial.data.update(order_segments=evidence, end_offsets=dict(current=[1, 0] * 4))
+                pair.verify_order_segments(trial.data, codec)
+                for change in (dict(codec='other'), dict(replicas=1), dict(partition_bytes=[0, 100] * 4),
+                               dict(total_bytes=400), dict(bytes_per_replica=500)):
+                    with self.assertRaises(RuntimeError):
+                        pair.verify_order_segments(trial.data | dict(order_segments=evidence | change), codec)
+            self.assertEqual(flags['baseline'], flags['uncompressed'])
 
     def test_width_pair_changes_only_activity_routing_on_both_services(self):
         with pair.ExitStack() as stack, patch.object(pair, 'require_mode'), \

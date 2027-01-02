@@ -279,9 +279,11 @@ def tcp_delta(before, after):
     return {k: after[k] - v for k, v in before.items() if k in after and after[k] >= v}
 
 
-ISSUER_LOG_STATS = r"""
+LOG_TOPICS = ('coupon-issue-v2', lab.TOPIC)
+TOPIC_LOG_STATS = r"""
+topic="$1"
 for part in 0 1 2 3 4 5 6 7; do
-  for segment in /tmp/kraft-combined-logs/coupon-issue-v2-"$part"/[0-9]*.log; do
+  for segment in /tmp/kraft-combined-logs/"$topic"-"$part"/[0-9]*.log; do
     if test ! -s "$segment"; then continue; fi
     bytes=$(stat -c '%s' "$segment")
     header=$(od -An -tu1 -j 16 -N 7 "$segment")
@@ -293,8 +295,15 @@ done
 """
 
 
-def log_sizes(raw, codec):
+ISSUER_LOG_STATS = 'set -- coupon-issue-v2\n' + TOPIC_LOG_STATS
+
+
+def log_sizes(raw, codec, populated=None):
     lab.require(codec in ('none', 'lz4'), 'Unexpected Kafka compression')
+    if populated is not None:
+        lab.require(isinstance(populated, (list, tuple)) and len(populated) == 8
+                    and all(type(flag) is bool for flag in populated) and any(populated),
+                    'Invalid populated partition mask')
     expected = 3 if codec == 'lz4' else 0
     sizes = [0] * 8
     for line in raw.splitlines():
@@ -304,17 +313,35 @@ def log_sizes(raw, codec):
         lab.require(part in range(8) and size >= 61 and magic == 2 and compression == expected,
                     'Unexpected topic record batch header')
         sizes[part] += size
-    lab.require(min(sizes) > 0, 'Missing populated issuer partition')
+    if populated is None:
+        lab.require(min(sizes) > 0, 'Missing populated issuer partition')
+    else:
+        lab.require(all((size > 0) == flag for size, flag in zip(sizes, populated)),
+                    'Topic partition segments do not match expected offsets')
     return sizes
 
 
-def observe_segments(name, codec):
+def _observe_topic_segments(name, topic, codec, populated=None):
     lab.check_host()
-    sizes = [log_sizes(lab.execute(['docker', 'exec', name + '-' + str(node), 'sh', '-ec', ISSUER_LOG_STATS]), codec)
+    lab.require(topic in LOG_TOPICS, 'Unexpected Kafka log topic')
+    sizes = [log_sizes(lab.execute(['docker', 'exec', name + '-' + str(node), 'sh', '-ec',
+                                    TOPIC_LOG_STATS, 'sh', topic]), codec, populated)
              for node in (1, 2, 3)]
-    lab.require(sizes[0] == sizes[1] == sizes[2], 'Issuer log replica sizes do not match at drain')
+    lab.require(sizes[0] == sizes[1] == sizes[2], 'Topic log replica sizes do not match at drain')
     return dict(codec=codec, partitions=8, replicas=3, partition_bytes=sizes[0],
                 bytes_per_replica=sum(sizes[0]), total_bytes=sum(map(sum, sizes)))
+
+
+def observe_segments(name, codec):
+    return _observe_topic_segments(name, 'coupon-issue-v2', codec)
+
+
+def observe_order_segments(name, codec, offsets):
+    lab.require(lab.TOPIC == 'seckill-kafka-durable-v1', 'Unexpected order topic')
+    lab.require(type(offsets) is list and len(offsets) == 8
+                and all(type(n) is int and n >= 0 for n in offsets) and any(offsets),
+                'Invalid order topic offsets')
+    return _observe_topic_segments(name, lab.TOPIC, codec, [n > 0 for n in offsets])
 
 
 REVOCATION_FIRST = 809000000
