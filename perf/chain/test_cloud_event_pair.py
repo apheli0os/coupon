@@ -257,11 +257,43 @@ class EventComparisonTest(unittest.TestCase):
             pair.expected_affinity(dict(services='0,1,2', client='2'), True)
 
     def test_order_profiles_change_only_one_policy_per_pair(self):
-        for suites, treatment in ((pair.ORDER_FETCH, 'fill'), (pair.ORDER_OFFSET, 'offset')):
+        for suites, treatment in ((pair.ORDER_FETCH, 'fill'), (pair.ORDER_OFFSET, 'offset'),
+                                  (pair.ORDER_WIDTH, 'singlelane')):
             self.assertEqual(('baseline', treatment), pair.PROFILES[suites[0]])
             self.assertEqual((treatment, 'baseline'), pair.PROFILES[suites[1]])
         with self.assertRaises(RuntimeError):
             pair.order_settings('assist')
+
+    def test_width_pair_changes_only_activity_routing_on_both_services(self):
+        with pair.ExitStack() as stack, patch.object(pair, 'require_mode'), \
+                patch.dict(pair.os.environ, GITHUB_SHA='revision'), \
+                patch.object(pair.os, 'sched_getaffinity', return_value={0, 1, 2, 3}, create=True):
+            for suite in pair.ORDER_WIDTH:
+                flags = {}
+                for profile in pair.PROFILES[suite]:
+                    trial = pair.EventTrial(stack, profile, suite)
+                    width = 1 if profile == 'singlelane' else 4
+                    self.assertEqual(width, trial.lanes)
+                    pair.validate_width(trial.data, width)
+                    flags[profile] = {}
+                    for service in ('order', 'seckill', 'coupon', 'gateway'):
+                        options = trial.service_options(service, service, pair.lab.PORTS[service])
+                        if service in ('order', 'seckill'):
+                            options.remove(f'--mall.seckill.kafka-durable.activity-partitions={width}')
+                        flags[profile][service] = options
+                self.assertEqual(flags['baseline'], flags['singlelane'])
+
+    def test_width_proof_checks_observed_routing_and_committed_orders(self):
+        proof = dict(activity_partitions=1, topic_partitions=8, verified_records=99)
+        stage = dict(partition_evidence=proof, final_counts=dict(orders=99))
+        arm = dict(partitions=1, buckets=1, stages=[stage])
+        pair.validate_width(arm, 1)
+        for change in (dict(partitions=4), dict(buckets=4)):
+            with self.assertRaises(RuntimeError):
+                pair.validate_width(arm | change, 1)
+        for change in (dict(activity_partitions=4), dict(topic_partitions=1), dict(verified_records=100)):
+            with self.assertRaises(RuntimeError):
+                pair.validate_width(arm | dict(stages=[stage | dict(partition_evidence=proof | change)]), 1)
 
     def test_final_order_positions_require_all_partitions_and_empty_uncommitted_logs(self):
         ends = [0, 0, 1, 2, 4, 5, 7, 8]

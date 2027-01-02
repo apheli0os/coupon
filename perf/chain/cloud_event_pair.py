@@ -15,7 +15,7 @@ from cloud_wallet_capacity import (
     ACK_PAIR, ASSIST_PAIRS, BROKER_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS,
     EVENT_PAIR, FETCH_PAIRS,
     HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, ORDER_FETCH, ORDER_OFFSET, ORDER_PAIRS,
-    PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
+    ORDER_WIDTH, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
@@ -52,6 +52,8 @@ PROFILES = {
     ORDER_FETCH[1]: ('fill', 'baseline'),
     ORDER_OFFSET[0]: ('baseline', 'offset'),
     ORDER_OFFSET[1]: ('offset', 'baseline'),
+    ORDER_WIDTH[0]: ('baseline', 'singlelane'),
+    ORDER_WIDTH[1]: ('singlelane', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -219,13 +221,28 @@ def expected_affinity(cpu_set, shared):
             for name in (*BROKERS, 'mysql', 'redis', 'order', 'coupon', 'gateway', 'seckill')}
 
 
+def validate_width(arm, width):
+    require(arm.get('partitions') == width and arm.get('buckets') == 1, 'Unexpected activity or coupon width')
+    for stage in arm['stages']:
+        evidence = stage.get('partition_evidence') or {}
+        require(evidence.get('activity_partitions') == width and evidence.get('topic_partitions') == 8
+                and evidence.get('verified_records') == stage['final_counts']['orders'],
+                'Activity routing evidence does not match committed orders')
+
+
 def validate_arms(control, trial):
     require(control.get('passed') is True and trial.get('passed') is True, 'Both arms must reconcile')
-    for key in ('revision', 'partitions', 'cpu_set', 'durability', 'inflight_limit', 'payment_priority', 'sales_policy'):
-        require(control.get(key) is not None and control[key] == trial.get(key), 'Mismatched event comparison: ' + key)
     suite = control.get('experiment')
     require(suite in TRIALS and trial.get('experiment') == suite and control['batch_profile'] == 'baseline'
             and trial['batch_profile'] == TRIALS[suite], 'Unexpected comparison arms')
+    for key in ('revision', 'cpu_set', 'durability', 'inflight_limit', 'payment_priority', 'sales_policy'):
+        require(control.get(key) is not None and control[key] == trial.get(key), 'Mismatched event comparison: ' + key)
+    if suite in ORDER_WIDTH:
+        validate_width(control, 4)
+        validate_width(trial, 1)
+    else:
+        require(control.get('partitions') is not None and control['partitions'] == trial.get('partitions'),
+                'Mismatched event comparison: partitions')
     require((control['outbox_wake_delay_ms'], trial['outbox_wake_delay_ms']) ==
             (25, 75 if suite == EVENT_PAIR else 25), 'Unexpected outbox delays')
     if suite in OBSERVED_PAIRS:
@@ -305,7 +322,7 @@ def validate_arms(control, trial):
 
 
 def order_settings(profile):
-    require(profile in ('baseline', 'fill', 'offset'), 'Unsupported order comparison')
+    require(profile in ('baseline', 'fill', 'offset', 'singlelane'), 'Unsupported order comparison')
     return dict(wait_ms=80 if profile == 'fill' else 0, group_offsets=profile == 'offset')
 
 

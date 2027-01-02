@@ -32,7 +32,8 @@ ASSIST_PAIRS = ('component-event-assist', 'component-event-assist-reverse')
 BROKER_PAIRS = ('component-event-broker', 'component-event-broker-reverse')
 ORDER_FETCH = ('component-event-order-fetch', 'component-event-order-fetch-reverse')
 ORDER_OFFSET = ('component-event-order-offset', 'component-event-order-offset-reverse')
-ORDER_PAIRS = (*ORDER_FETCH, *ORDER_OFFSET)
+ORDER_WIDTH = ('component-event-order-one', 'component-event-order-one-reverse')
+ORDER_PAIRS = (*ORDER_FETCH, *ORDER_OFFSET, *ORDER_WIDTH)
 PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS, *SUBMIT_PAIRS, *INDEX_PAIRS, *SHARE_PAIRS, *COMPAT_PAIRS,
                  *ASSIST_PAIRS, *BROKER_PAIRS, *ORDER_PAIRS)
 CAPACITY_LANES = cost.COST_LANES
@@ -54,7 +55,7 @@ def resolve_batch_profile():
 
 def batch_profile_options(profile, service):
     require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded', 'hold',
-                        'local', 'omit', 'shared', 'compact', 'assist', 'broker-c1', 'fill', 'offset'),
+                        'local', 'omit', 'shared', 'compact', 'assist', 'broker-c1', 'fill', 'offset', 'singlelane'),
             'Unsupported checkout batch profile')
     if service == 'order':
         return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack')).lower()]
@@ -233,8 +234,9 @@ class WalletCapacityCheckout(wallet_checkout.WalletCheckout):
     def __init__(self, stack, lanes=CAPACITY_LANES, mode='smoke'):
         self.check_mode()
         require(mode == 'smoke' and lanes == CAPACITY_LANES,
-                'Capacity staircase requires a single 4-partition smoke stack')
-        lab.Runner.__init__(self, stack, CAPACITY_LANES, 'smoke')
+                'Capacity staircase requires the default smoke stack arguments')
+        width = 1 if self.experiment in ORDER_WIDTH and self.arm == 'singlelane' else CAPACITY_LANES
+        lab.Runner.__init__(self, stack, width, 'smoke')
         self.trade = True
         self.batch_profile = self.resolve_profile()
         self.observe_evidence = True

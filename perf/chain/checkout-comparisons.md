@@ -87,6 +87,12 @@ Run `component-event-broker` and `component-event-broker-reverse` to compare nor
 
 Check `broker_compilers` against all three running processes. Read `broker_scheduler` as CPU time and runnable wait in milliseconds from surviving threads around the client run. Linux truncates thread names. Unclassified threads stay in `other`, and threads that leave between snapshots contribute no samples. Use per-process core counts for total cost. Compare CPU per paid order, payment and merchant completion rates, checkout P99 and drain at matched qualified tiers. A lower compilation cost during startup alone does not establish a sustained throughput gain.
 
+## Activity routing and order batches
+
+`component-event-order-one` compares four active partitions per sale with one. Its `-reverse` variant reverses execution order. Each arm starts a separate stack with new activities. Both the reservation and order services use the selected width from the start. Width affects Redis bucket traversal and allocation slots as well as Kafka routing. Keep existing activities on their original layout.
+
+The topic retains eight partitions and eight consumers. Both arms use one coupon inventory authority, the same admission and payment settings, ordered batches and synchronous offsets. Compare verified order rows per database commit, listener wait, charge latency and successful throughput at matching clean rates. Reconcile the routed order records and all eight final group positions before interpreting results.
+
 ## Capture under live checkout
 
 `component-event-assist` and `component-event-assist-reverse` run guarded V2 debit for all buyers. The control uses single transactions. The other arm enables 16-row guarded capture batches with a second leader available when a full deferred prefix waits. Both retain the gateway, Redis submission guard, confirmed coupon and amount, 16-row asynchronous merchant posting, posting read and reconciliation. Neither the wallet nor order is prebuilt.
