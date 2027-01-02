@@ -18,10 +18,12 @@ import com.mall.coupon.domain.exception.RefundOrderConflict;
 import com.mall.coupon.feign.OrderFeignClient;
 import com.mall.coupon.mapper.CouponSettlementMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
@@ -573,6 +575,45 @@ class CouponSettlementServiceImplTest {
         when(settlementMapper.selectByOrdersAndCoupons(any(), any())).thenThrow(fatal);
         var thrownError = assertThrows(AssertionError.class, () -> service.settleBatchByOrders(List.of(m1, m2)));
         assertEquals(fatal, thrownError);
+    }
+
+    @Test
+    void lockCouponDirectInsertUsesStaticInsertAndReplaysOnDuplicateKey() {
+        var registry = new SimpleMeterRegistry();
+        var metered = new CouponSettlementServiceImpl(
+                settlementMapper, userCouponMapper, idGenerator,
+                transactionTemplate, orderFeignClient, userCouponCacheService, registry);
+        metered.configureDirectInsert(new MockEnvironment()
+                .withProperty("mall.coupon.lock.direct-insert", "true"));
+        assertEquals(1.0, registry.get("mall.coupon.lock.direct_insert").gauge().value());
+
+        UserCoupon coupon = unusedDiscountCoupon(551L, 1001L);
+        when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-DIRECT-1", 551L)).thenReturn(null);
+        when(userCouponMapper.selectForLock(eq(551L), eq(1001L), any())).thenReturn(coupon);
+        when(idGenerator.nextId()).thenReturn(7551L);
+        when(settlementMapper.insertLocked(any(CouponSettlement.class))).thenReturn(1);
+        when(userCouponMapper.lockCoupon(eq(551L), eq(1001L), eq("ORD-DIRECT-1"), any())).thenReturn(1);
+
+        CouponLockResult result = metered.lockCoupon(lockRequest(1001L, "ORD-DIRECT-1", 551L, new BigDecimal("5999.00")));
+        assertEquals(new BigDecimal("200.00"), result.getDiscountAmount());
+        verify(settlementMapper).insertLocked(any(CouponSettlement.class));
+        verify(settlementMapper, never()).insert(any(CouponSettlement.class));
+        assertEquals(1.0, registry.get("mall.coupon.lock.direct_inserts").counter().count());
+
+        UserCoupon raceCoupon = unusedDiscountCoupon(552L, 1001L);
+        CouponSettlement winner = settlement(7552L, 1001L, "ORD-DIRECT-2", 552L, CouponEnums.SETTLEMENT_LOCKED);
+        when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-DIRECT-2", 552L)).thenReturn(null, winner);
+        when(userCouponMapper.selectForLock(eq(552L), eq(1001L), any())).thenReturn(raceCoupon);
+        when(userCouponMapper.selectByIdAndUser(552L, 1001L)).thenReturn(raceCoupon);
+        when(idGenerator.nextId()).thenReturn(7552L);
+        when(settlementMapper.insertLocked(any(CouponSettlement.class))).thenThrow(new DuplicateKeyException("dup"));
+        CouponLockResult replayed = metered.lockCoupon(lockRequest(1001L, "ORD-DIRECT-2", 552L, new BigDecimal("5999.00")));
+        assertEquals(new BigDecimal("200.00"), replayed.getDiscountAmount());
+
+        when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-DIRECT-3", 551L)).thenReturn(null);
+        when(settlementMapper.insertLocked(any(CouponSettlement.class))).thenReturn(0);
+        assertThrows(IllegalStateException.class,
+                () -> metered.lockCoupon(lockRequest(1001L, "ORD-DIRECT-3", 551L, new BigDecimal("5999.00"))));
     }
 
     private OrderQueryResult orderResult(String orderId, int status, Long couponId) {

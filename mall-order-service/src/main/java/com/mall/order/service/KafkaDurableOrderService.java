@@ -28,6 +28,7 @@ import org.springframework.core.env.Profiles;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -66,11 +67,14 @@ public class KafkaDurableOrderService {
     private final Counter batchCompletions;
     private final Counter completionFallbacks;
     private final Counter replayBatches;
+    private final Counter leanAllocationChecks;
+    private final Counter directSingleInserts;
     private final Map<String, Counter> metrics = new HashMap<>();
     private final Map<String, Timer> batchPhases = new HashMap<>();
     private final AtomicBoolean combinedReceiptRead = new AtomicBoolean();
     private volatile OrderResultReads resultReads;
     private volatile boolean combinedCheck;
+    private volatile boolean leanAllocationCheck;
     private volatile boolean batchRedis;
     private volatile boolean sharded;
     private volatile int activityPartitions = KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS;
@@ -86,6 +90,8 @@ public class KafkaDurableOrderService {
         boolean singleDatabase = !environment.acceptsProfiles(Profiles.of("sharding"));
         sharded = !singleDatabase;
         combinedCheck = singleDatabase && environment.getProperty("mall.order.kafka-durable.combined-check", Boolean.class, true);
+        leanAllocationCheck = combinedCheck
+                && environment.getProperty("mall.order.kafka-durable.lean-allocation-check", Boolean.class, false);
         combinedReceiptRead.set(singleDatabase
                 && environment.getProperty("mall.order.kafka-durable.combined-receipt-read", Boolean.class, false));
         batchRedis = environment.getProperty("mall.order.kafka-durable.batch-redis", Boolean.class, false);
@@ -131,9 +137,12 @@ public class KafkaDurableOrderService {
         batchCompletions = registry.counter("mall.order.kafka_durable.batch_completions");
         completionFallbacks = registry.counter("mall.order.kafka_durable.completion_fallbacks");
         replayBatches = registry.counter("mall.order.kafka_durable.replay_batches");
+        leanAllocationChecks = registry.counter("mall.order.kafka_durable.lean_allocation_checks");
+        directSingleInserts = registry.counter("mall.order.kafka_durable.direct_single_inserts");
         registry.gauge("mall.order.kafka_durable.activity_partitions", this, service -> service.activityPartitions);
         registry.gauge("mall.order.kafka_durable.topic_partitions", this, service -> service.topicPartitions);
         registry.gauge("mall.order.kafka_durable.batch_redis_enabled", this, service -> service.batchRedis ? 1.0 : 0.0);
+        registry.gauge("mall.order.kafka_durable.lean_allocation_check", this, service -> service.leanAllocationCheck ? 1.0 : 0.0);
         registry.gauge("mall.order.kafka_durable.combined_receipt_read", combinedReceiptRead, flag -> flag.get() ? 1.0 : 0.0);
         for (String phase : List.of("prepare", "begin", "check", "allocation", "orders", "finish", "redis")) {
             batchPhases.put(phase, registry.timer("mall.order.kafka_durable.batch.phase", "phase", phase));
@@ -425,8 +434,14 @@ public class KafkaDurableOrderService {
 
     private boolean insertFreshBatch(List<DurableRecord> allocations, List<SeckillOrder> orders, BatchTiming timing) {
         timing.opened = System.nanoTime();
-        if (!recordMapper.noReplayOrBlockedAllocation(allocations)) {
+        boolean clear = leanAllocationCheck
+                ? recordMapper.noBlockedAllocation(allocations)
+                : recordMapper.noReplayOrBlockedAllocation(allocations);
+        if (!clear) {
             return false;
+        }
+        if (leanAllocationCheck) {
+            increment(leanAllocationChecks, 1);
         }
         timing.checked = System.nanoTime();
         if (recordMapper.insertCreatedBatch(allocations) != allocations.size()) {
@@ -598,7 +613,12 @@ public class KafkaDurableOrderService {
         String[] conflictReason = new String[1];
         Outcome outcome = transactionTemplate.execute(tx -> {
             boolean fresh = combinedCheck && !missingReservation && reservationConflict == null
-                    && recordMapper.isNewAllocation(partition, offset, orderId, activityId, userId, requestKey);
+                    && (leanAllocationCheck
+                    ? recordMapper.isNewAllocationLean(partition, offset, orderId, activityId, userId)
+                    : recordMapper.isNewAllocation(partition, offset, orderId, activityId, userId, requestKey));
+            if (fresh && leanAllocationCheck) {
+                increment(leanAllocationChecks, 1);
+            }
             if (!fresh) {
                 if (recordMapper.findQuarantineByCoordinate(partition, offset) != null) {
                     return Outcome.QUARANTINED;
@@ -642,13 +662,7 @@ public class KafkaDurableOrderService {
                 conflictReason[0] = "ORDER_ID_IDENTITY_CONFLICT";
                 return null;
             } catch (DuplicateKeyException duplicate) {
-                DurableRecord concurrent = inserted ? null : recordMapper.findByOrderId(orderId);
-                if (concurrent != null && matchesIdentity(concurrent, message)) {
-                    return reconcileExistingRecord(concurrent, message, delivery, conflictReason);
-                }
-                tx.setRollbackOnly();
-                conflictReason[0] = "ALLOCATION_CONFLICT";
-                return null;
+                return resolveDuplicateAllocation(inserted, message, delivery, conflictReason, tx);
             }
         });
         if (outcome == null) {
@@ -658,6 +672,41 @@ public class KafkaDurableOrderService {
             return Outcome.QUARANTINED;
         }
         return outcome;
+    }
+
+    private Outcome resolveDuplicateAllocation(boolean inserted, SeckillOrderMessage message,
+            DeliveryEvidence delivery, String[] conflictReason, TransactionStatus tx) {
+        if (!inserted) {
+            DurableRecord concurrent = recordMapper.findByOrderId(message.getOrderId());
+            if (concurrent != null) {
+                if (matchesIdentity(concurrent, message)) {
+                    return reconcileExistingRecord(concurrent, message, delivery, conflictReason);
+                }
+                if (leanAllocationCheck) {
+                    tx.setRollbackOnly();
+                    conflictReason[0] = "ORDER_ID_IDENTITY_CONFLICT";
+                    return null;
+                }
+            } else if (leanAllocationCheck) {
+                DurableRecord byRequest = recordMapper.findByRequest(
+                        message.getActivityId(), message.getUserId(), message.getRequestKey());
+                if (byRequest != null) {
+                    if (byRequest.orderId().equals(message.getOrderId())) {
+                        Outcome resolved = reconcileExistingRecord(byRequest, message, delivery, conflictReason);
+                        if (resolved == null) {
+                            tx.setRollbackOnly();
+                        }
+                        return resolved;
+                    }
+                    tx.setRollbackOnly();
+                    conflictReason[0] = "REQUEST_KEY_ORDER_CONFLICT";
+                    return null;
+                }
+            }
+        }
+        tx.setRollbackOnly();
+        conflictReason[0] = "ALLOCATION_CONFLICT";
+        return null;
     }
 
     private int insertCreatedRecord(SeckillOrderMessage message, int partition, long offset) {
@@ -676,8 +725,12 @@ public class KafkaDurableOrderService {
         }
         SeckillOrder order = buildOrder(message);
         try {
-            if (orderMapper.insert(order) != 1) {
+            int written = leanAllocationCheck ? orderMapper.insertSingleStrict(order) : orderMapper.insert(order);
+            if (written != 1) {
                 throw new IllegalStateException("Unexpected durable order insert count");
+            }
+            if (leanAllocationCheck) {
+                increment(directSingleInserts, 1);
             }
         } catch (DuplicateKeyException duplicate) {
             SeckillOrder stored = orderMapper.findOwned(message.getOrderId(), message.getUserId());

@@ -48,6 +48,17 @@ public interface KafkaDurableRecordMapper {
                             @Param("orderId") String orderId, @Param("activityId") long activityId,
                             @Param("userId") long userId, @Param("requestKey") String requestKey);
 
+    @Select("""
+            SELECT NOT EXISTS (SELECT 1 FROM seckill_kafka_durable_quarantine
+                               WHERE kafka_partition = #{partition} AND kafka_offset = #{offset})
+               AND NOT EXISTS (SELECT 1 FROM seckill_kafka_durable_quarantine WHERE order_id = #{orderId})
+               AND NOT EXISTS (SELECT 1 FROM seckill_release_receipt
+                               WHERE user_id = #{userId} AND activity_id = #{activityId} AND order_id = #{orderId})
+            """)
+    boolean isNewAllocationLean(@Param("partition") int partition, @Param("offset") long offset,
+                                @Param("orderId") String orderId, @Param("activityId") long activityId,
+                                @Param("userId") long userId);
+
     @Lang(DurableBatchLanguageDriver.class)
     @Select("""
             SELECT NOT EXISTS (SELECT 1 FROM seckill_kafka_durable_quarantine WHERE (kafka_partition,kafka_offset) IN
@@ -60,6 +71,17 @@ public interface KafkaDurableRecordMapper {
                 (<rows>(#{r.userId},#{r.activityId},#{r.orderId})</rows>))
             """)
     boolean noReplayOrBlockedAllocation(@Param("rows") List<DurableRecord> rows);
+
+    @Lang(DurableBatchLanguageDriver.class)
+    @Select("""
+            SELECT NOT EXISTS (SELECT 1 FROM seckill_kafka_durable_quarantine WHERE (kafka_partition,kafka_offset) IN
+                (<rows>(#{r.kafkaPartition},#{r.kafkaOffset})</rows>))
+            AND NOT EXISTS (SELECT 1 FROM seckill_kafka_durable_quarantine WHERE order_id IN
+                (<rows>#{r.orderId}</rows>))
+            AND NOT EXISTS (SELECT 1 FROM seckill_release_receipt WHERE (user_id,activity_id,order_id) IN
+                (<rows>(#{r.userId},#{r.activityId},#{r.orderId})</rows>))
+            """)
+    boolean noBlockedAllocation(@Param("rows") List<DurableRecord> rows);
 
     @Lang(DurableBatchLanguageDriver.class)
     @Insert("""

@@ -84,5 +84,7 @@ HealthyShardIndependent ==
   (shardAFailed /\ ((ShardB \ Blocked) \ handled # {})) => ENABLED BatchSettleShard(ShardB)
 BatchFetchPreservesBoundedProgress ==
   handled \subseteq Rows \ Blocked /\ budget \in 0..RowsPerTick
+DirectLockNeverBypassesBlocked ==
+  (handled \cap Blocked) = {}
 EventuallyHandled == <>(handled = Rows \ Blocked)
 ====

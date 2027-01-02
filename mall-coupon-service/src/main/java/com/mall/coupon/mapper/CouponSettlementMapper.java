@@ -3,6 +3,7 @@ package com.mall.coupon.mapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.mall.coupon.domain.entity.CouponSettlement;
 import com.mall.coupon.domain.model.CouponLockPrefetch;
+import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Result;
@@ -17,6 +18,17 @@ import java.util.List;
 public interface CouponSettlementMapper extends BaseMapper<CouponSettlement> {
 
     record SettlementKey(long userId, String orderId, long couponId) { }
+
+    @Insert("""
+            INSERT INTO coupon_settlement (
+                id, user_id, order_id, user_coupon_id, template_id, issuer_merchant_id, order_merchant_id,
+                status, order_amount, discount_amount, pay_amount, lock_time, create_time, update_time
+            ) VALUES (
+                #{id}, #{userId}, #{orderId}, #{userCouponId}, #{templateId}, #{issuerMerchantId}, #{orderMerchantId},
+                #{status}, #{orderAmount}, #{discountAmount}, #{payAmount}, #{lockTime}, #{createTime}, #{updateTime}
+            )
+            """)
+    int insertLocked(CouponSettlement settlement);
 
     @Select("""
             <script>

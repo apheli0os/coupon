@@ -28,11 +28,13 @@ import com.mall.coupon.service.impl.CouponLockMetrics.Outcome;
 import com.mall.coupon.service.impl.CouponLockMetrics.Path;
 import com.mall.coupon.service.impl.CouponLockMetrics.Result;
 import com.mall.coupon.service.impl.CouponLockMetrics.Stage;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -74,12 +76,19 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
     private final DataSource dataSource;
     private final CouponLockMetrics lockMetrics;
     private final boolean combinedPrefetchEnabled;
+    private final Counter directInserts;
+    private volatile boolean directInsert;
     private volatile GuardedCouponRedemption guardedRedemption;
     private SweepCursor nextSweep;
 
     @Autowired
     void configureRedemption(GuardedCouponRedemption redemption) {
         guardedRedemption = redemption.supports(dataSource, transactionTemplate) ? redemption : null;
+    }
+
+    @Autowired
+    void configureDirectInsert(Environment environment) {
+        directInsert = environment.getProperty("mall.coupon.lock.direct-insert", Boolean.class, false);
     }
 
     private record SweepCursor(LocalDateTime deadline, LocalDateTime afterTime, Long afterId) { }
@@ -229,6 +238,12 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
         this.dataSource = dataSource;
         this.lockMetrics = CouponLockMetrics.of(meterRegistry, combinedPrefetchEnabled);
         this.combinedPrefetchEnabled = combinedPrefetchEnabled;
+        if (meterRegistry != null) {
+            meterRegistry.gauge("mall.coupon.lock.direct_insert", this, service -> service.directInsert ? 1.0 : 0.0);
+            this.directInserts = meterRegistry.counter("mall.coupon.lock.direct_inserts");
+        } else {
+            this.directInserts = null;
+        }
         expirationTransaction = new TransactionTemplate(
                 Objects.requireNonNull(transactionTemplate.getTransactionManager()), transactionTemplate);
         expirationTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -326,7 +341,16 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
                 locked = Boolean.TRUE.equals(transactionTemplate.execute(tx -> {
                     long insertStart = lockMetrics.start();
                     try {
-                        settlementMapper.insert(settlement);
+                        if (directInsert) {
+                            if (settlementMapper.insertLocked(settlement) != 1) {
+                                throw new IllegalStateException("Unexpected coupon settlement insert count");
+                            }
+                            if (directInserts != null) {
+                                directInserts.increment();
+                            }
+                        } else {
+                            settlementMapper.insert(settlement);
+                        }
                         trace.recordInsert(Result.OK, lockMetrics.elapsed(insertStart));
                     } catch (DuplicateKeyException dup) {
                         trace.recordInsert(Result.DUPLICATE_KEY, lockMetrics.elapsed(insertStart));

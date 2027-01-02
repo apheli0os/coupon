@@ -15,10 +15,10 @@ from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
     ACK_PAIR, ASSIST_PAIRS, ASYNC_BATCH_PAIRS, BROKER_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR,
     CRYPTO_PAIRS, DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS, HEADER_PAIRS,
-    HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, KAFKA_POLL_PAIRS, LEAN_BROKER_PAIRS, LEAN_POLL_PAIRS,
-    LOW_WRITE_PAIRS, MERCHANT_PAIRS, ORDER_FAST_PAIRS, ORDER_FETCH, ORDER_OFFSET, ORDER_PAIRS, ORDER_CODEC,
-    ORDER_WIDTH, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH, WalletCapacityCheckout, require_mode,
-    stage_stop_reasons,
+    HOLD_PAIRS, IDLE_CONVERGE_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, KAFKA_POLL_PAIRS, LEAN_BROKER_PAIRS,
+    LEAN_POLL_PAIRS, LOW_WRITE_PAIRS, MERCHANT_PAIRS, ORDER_FAST_PAIRS, ORDER_FETCH, ORDER_OFFSET, ORDER_PAIRS,
+    ORDER_CODEC, ORDER_WIDTH, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH, WalletCapacityCheckout,
+    require_mode, stage_stop_reasons,
 )
 
 
@@ -76,6 +76,8 @@ PROFILES = {
     ASYNC_BATCH_PAIRS[1]: ('asyncbatch', 'baseline'),
     LEAN_BROKER_PAIRS[0]: ('baseline', 'leanbroker'),
     LEAN_BROKER_PAIRS[1]: ('leanbroker', 'baseline'),
+    IDLE_CONVERGE_PAIRS[0]: ('baseline', 'idleconverge'),
+    IDLE_CONVERGE_PAIRS[1]: ('idleconverge', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -266,12 +268,12 @@ def validate_arms(control, trial):
         require(control.get('partitions') is not None and control['partitions'] == trial.get('partitions'),
                 'Mismatched event comparison: partitions')
     require((control['outbox_wake_delay_ms'], trial['outbox_wake_delay_ms']) ==
-            ((100, 100) if suite in LEAN_BROKER_PAIRS else
+            ((100, 100) if suite in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS) else
              (25, 75 if suite == EVENT_PAIR else (100 if suite in ASYNC_BATCH_PAIRS else 25))),
             'Unexpected outbox delays')
     if suite in OBSERVED_PAIRS:
         for arm in (control, trial):
-            expected_reuse = (suite in LEAN_BROKER_PAIRS
+            expected_reuse = (suite in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS)
                               or arm['batch_profile'] in ('reuse', 'leanpoll', 'asyncbatch'))
             require(arm.get('early_intake') == (arm['batch_profile'] == 'early')
                     and arm.get('reuse_created') == expected_reuse,
@@ -281,9 +283,9 @@ def validate_arms(control, trial):
             percent = 100 if suite in ASSIST_PAIRS or arm['batch_profile'] == 'guarded' else 0
             if suite in KAFKA_POLL_PAIRS:
                 expected_coupon = coupon_fetch_flags(arm['batch_profile'] == 'kafkapoll', wallet=True)
-            elif suite in LEAN_BROKER_PAIRS:
+            elif suite in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
                 expected_coupon = coupon_fetch_flags(
-                    True, wallet=True, wait_ms=2000 if arm['batch_profile'] == 'leanbroker' else 500)
+                    True, wallet=True, wait_ms=2000 if arm['batch_profile'] in ('leanbroker', 'idleconverge') else 500)
             elif suite in (*ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS):
                 expected_coupon = coupon_fetch_flags(True, wallet=True)
             else:
@@ -362,6 +364,16 @@ def validate_arms(control, trial):
                 and control.get('durable_concurrency') == 8 and trial.get('durable_concurrency') == 4
                 and control.get('lean_broker_opt') is False and trial.get('lean_broker_opt') is True,
                 'Unexpected lean-broker optimization settings')
+    if suite in IDLE_CONVERGE_PAIRS:
+        require(control.get('fast_crypto') is True and trial.get('fast_crypto') is True
+                and control.get('kafka_poll_opt') is True and trial.get('kafka_poll_opt') is True
+                and control.get('order_fast_opt') is True and trial.get('order_fast_opt') is True
+                and control.get('low_write_opt') is True and trial.get('low_write_opt') is True
+                and control.get('async_batch_opt') is True and trial.get('async_batch_opt') is True
+                and control.get('compatibility_workers') == 1 and trial.get('compatibility_workers') == 1
+                and control.get('durable_concurrency') == 8 and trial.get('durable_concurrency') == 8
+                and control.get('idle_converge_opt') is False and trial.get('idle_converge_opt') is True,
+                'Unexpected idle-converge optimization settings')
     if suite in MERCHANT_PAIRS:
         for arm, wait in ((control, 0), (trial, 64)):
             require(arm.get('merchant_wait_ms') == wait and arm.get('merge_merchant_poll') is True
@@ -402,7 +414,8 @@ def validate_arms(control, trial):
                     and all(r['verified_payments'] == r['planned'] == r['rate'] * r['seconds']
                             and not stage_stop_reasons(r) for r in primers), 'Incomplete JIT conditioning')
     if suite == IDLE_PAIR or suite in OBSERVED_PAIRS:
-        expected_trial_bg = cloud_background.settings(True, wait_ms=2000 if suite in LEAN_BROKER_PAIRS else 500)
+        expected_trial_bg = cloud_background.settings(
+            True, wait_ms=2000 if suite in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS) else 500)
         require(control.get('background_order_flags') == cloud_background.settings(suite in OBSERVED_PAIRS)
                 and trial.get('background_order_flags') == expected_trial_bg, 'Unexpected background settings')
         for arm in (control, trial):
@@ -576,6 +589,19 @@ def verify_low_write(row, enabled):
                 'Unexpected low-write verification coverage')
 
 
+def verify_idle_converge(row, enabled):
+    planned = row['planned']
+    delta = row['delta']
+    keys = ('lean_allocation_checks', 'direct_single_inserts', 'direct_settlement_inserts')
+    if not (planned > 0 and all(type(delta.get(k)) is int and delta[k] >= 0 for k in keys)):
+        require(False, 'Unexpected idle-converge verification coverage')
+    if enabled:
+        require(delta['lean_allocation_checks'] > 0 and delta['direct_settlement_inserts'] >= planned,
+                'Unexpected idle-converge verification coverage')
+    else:
+        require(all(delta[k] == 0 for k in keys), 'Unexpected idle-converge verification coverage')
+
+
 def merchant_cost(row, complete=False):
     delta, timers = row['delta'], row['timers']['order']
     polls, merged, records = (delta[k] for k in ('poll_calls', 'poll_merged', 'poll_records'))
@@ -621,7 +647,8 @@ def paired_rates(control, trial):
                     'Checkout observations or order owner reads incomplete')
             require(row['rate'] in probe_rates(data['experiment']) and row['rate'] not in rates,
                     'Repeated or unexpected probe rate')
-            mixed = data['batch_profile'] in ('batch', 'ack', 'leanpoll', 'asyncbatch')
+            mixed = (data['batch_profile'] in ('batch', 'ack', 'leanpoll', 'asyncbatch', 'leanbroker', 'idleconverge')
+                     or data['experiment'] in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS))
             require(row['batch_enabled'] == mixed, 'Swapped event observations')
             counts = row['event_counts']
             if data['experiment'] in ORDER_PAIRS:
@@ -644,11 +671,13 @@ def paired_rates(control, trial):
                 verify_kafka_poll(row, True)
                 verify_order_fast(row, True)
                 verify_low_write(row, data['low_write_opt'])
-            if data['experiment'] in (*LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS):
+            if data['experiment'] in (*LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
                 verify_fast_crypto(row, True)
                 verify_kafka_poll(row, True)
                 verify_order_fast(row, True)
                 verify_low_write(row, True)
+            if data['experiment'] in IDLE_CONVERGE_PAIRS:
+                verify_idle_converge(row, data['idle_converge_opt'])
             if data['experiment'] in ASSIST_PAIRS:
                 require(row.get('live_capture') == live_capture(row, data['assist_enabled']), 'Invalid live capture evidence')
             if data['experiment'] in INDEX_PAIRS:
@@ -670,7 +699,7 @@ def paired_rates(control, trial):
                     and (counts['outbox_commits'] or 0) > 0, 'Missing transaction observations')
             require((counts['sales_fast_rows'] > 0) == (
                     data['batch_profile'] in ('batch', 'lowwrite')
-                    or data['experiment'] in (*LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS)),
+                    or data['experiment'] in (*LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS)),
                     'Unexpected sales fast path')
             if data['batch_profile'] in ('batch', 'ack'):
                 require(counts['mixed_ack']['rounds'] > 0, 'Mixed writer mismatch')
@@ -681,7 +710,8 @@ def paired_rates(control, trial):
                     and counts['sales_entry_messages'] >= row['paid'], 'Unverified event batches')
             if data['experiment'] == IDLE_PAIR or data['experiment'] in OBSERVED_PAIRS:
                 require(isinstance(row.get('consumer_seconds'), (int, float)) and row['consumer_seconds'] > 0
-                        and row.get('consumer_activity') == cloud_background.stage(row, data.get('compatibility_workers', 8)),
+                        and row.get('consumer_activity') == cloud_background.stage(
+                            row, data.get('compatibility_workers', 8), data.get('durable_concurrency', 8)),
                         'Incomplete background consumer observations')
             rates[row['rate']] = row
         return rates
@@ -729,17 +759,19 @@ class EventTrial(WalletCapacityCheckout):
         require(suite in PROFILES and profile in PROFILES[suite], 'Unknown event arm')
         self.experiment = suite
         self.arm = profile
-        self.enabled = profile in ('batch', 'ack', 'leanpoll', 'asyncbatch', 'leanbroker') or suite in LEAN_BROKER_PAIRS
+        self.enabled = (profile in ('batch', 'ack', 'leanpoll', 'asyncbatch', 'leanbroker', 'idleconverge')
+                        or suite in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS))
         self.idle_pair = suite == IDLE_PAIR or suite in OBSERVED_PAIRS
         super().__init__(stack)
         if self.idle_pair:
-            wait_ms = 2000 if (suite in LEAN_BROKER_PAIRS and profile == 'leanbroker') else 500
+            wait_ms = 2000 if (suite in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS)
+                               and profile in ('leanbroker', 'idleconverge')) else 500
             self.data['background_order_flags'] = cloud_background.settings(
                 profile == 'idle' or suite in OBSERVED_PAIRS, wait_ms=wait_ms)
             self.fetch_times = []
         if suite in OBSERVED_PAIRS:
             self.data.update(early_intake=profile == 'early',
-                             reuse_created=(suite in LEAN_BROKER_PAIRS
+                             reuse_created=(suite in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS)
                                             or profile in ('reuse', 'leanpoll', 'asyncbatch')))
         if suite == CPU_SAMPLE:
             self.profiling = True
@@ -810,6 +842,16 @@ class EventTrial(WalletCapacityCheckout):
                              durable_concurrency=4 if enabled else 8,
                              compatibility_workers=1,
                              coupon_flags=coupon_fetch_flags(True, wallet=True, wait_ms=2000 if enabled else 500))
+        if suite in IDLE_CONVERGE_PAIRS:
+            enabled = profile == 'idleconverge'
+            self.data.update(fast_crypto=True, kafka_poll_opt=True,
+                             order_fast_opt=True,
+                             low_write_opt=True,
+                             async_batch_opt=True,
+                             idle_converge_opt=enabled,
+                             durable_concurrency=8,
+                             compatibility_workers=1,
+                             coupon_flags=coupon_fetch_flags(True, wallet=True, wait_ms=2000 if enabled else 500))
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -862,7 +904,8 @@ class EventTrial(WalletCapacityCheckout):
 
     def expected_sales_assignment(self):
         if (self.experiment in LEAN_POLL_PAIRS and self.data.get('lean_poll_opt')) or (
-                self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS) and self.data.get('async_batch_opt')):
+                self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS)
+                and self.data.get('async_batch_opt')):
             return [16]
         return super().expected_sales_assignment()
 
@@ -875,24 +918,25 @@ class EventTrial(WalletCapacityCheckout):
             expected = [8] if self.data['lean_poll_opt'] else [4, 4]
             return (lab.assignments(order, 'order-merchant-posting-v1') == expected
                     and lab.assignments(coupon, 'coupon-order-paid-group') == expected)
-        if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+        if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             order = lab.fetch(lab.PORTS['order'], 'prometheus')
             coupon = lab.fetch(lab.PORTS['coupon'], 'prometheus')
             expected_paid = [8] if self.data['async_batch_opt'] else [4, 4]
             if not (lab.assignments(order, 'order-merchant-posting-v1') == [4, 4]
                     and lab.assignments(coupon, 'coupon-order-paid-group') == expected_paid):
                 return False
-            if self.experiment in LEAN_BROKER_PAIRS:
-                expected_idle = [8] if self.data['lean_broker_opt'] else [4, 4]
+            if self.experiment in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
+                converged = self.data.get('lean_broker_opt') or self.data.get('idle_converge_opt')
+                expected_idle = [8] if converged else [4, 4]
                 return (lab.assignments(coupon, 'coupon-issue-v2-group') == expected_idle
                         and lab.assignments(coupon, 'coupon-claim-consumer-group') == expected_idle)
             return True
         return True
 
     def batch_service_options(self, service):
-        if self.experiment in (*LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS) and service == 'seckill':
+        if self.experiment in (*LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS) and service == 'seckill':
             return ['--mall.seckill.sales.fast-insert=true']
-        if self.experiment in LEAN_BROKER_PAIRS and service == 'order':
+        if self.experiment in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS) and service == 'order':
             return ['--mall.order.outbox-combined-ack=true']
         return super().batch_service_options(service)
 
@@ -901,7 +945,7 @@ class EventTrial(WalletCapacityCheckout):
         if self.experiment in ORDER_CODEC and service == 'seckill':
             options.append('--spring.kafka.producer.properties[compression.type]=' + self.data['order_codec'])
         if self.experiment in (*KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS,
-                               *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS) and service == 'seckill':
+                               *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS) and service == 'seckill':
             enabled = self.data['kafka_poll_opt']
             options.append('--mall.seckill.kafka-durable.skip-caught-up-lane-sync=' + str(enabled).lower())
             if enabled:
@@ -911,14 +955,16 @@ class EventTrial(WalletCapacityCheckout):
                 '--spring.kafka.listener.concurrency=1',
                 '--mall.seckill.admission-poll-ms=2000',
             ])
-        if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS) and self.data['async_batch_opt'] and service == 'seckill':
+        if (self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS)
+                and self.data['async_batch_opt'] and service == 'seckill'):
             options.extend([
                 '--mall.seckill.sales.concurrency=1',
                 '--mall.seckill.sales.fetch-wait-ms=100',
                 '--mall.seckill.sales.fetch-min-bytes=8192',
                 '--mall.seckill.admission-poll-ms=2000',
             ])
-        if self.experiment in LEAN_BROKER_PAIRS and self.data['lean_broker_opt'] and service == 'seckill':
+        if ((self.experiment in LEAN_BROKER_PAIRS and self.data['lean_broker_opt'])
+                or (self.experiment in IDLE_CONVERGE_PAIRS and self.data['idle_converge_opt'])) and service == 'seckill':
             options.extend([
                 '--spring.kafka.consumer.properties[fetch.min.bytes]=1',
                 '--spring.kafka.consumer.properties[fetch.max.wait.ms]=2000',
@@ -928,20 +974,21 @@ class EventTrial(WalletCapacityCheckout):
             if self.experiment in MERCHANT_PAIRS:
                 options.append('--mall.order.payment.merchant-fetch-wait-ms=' + str(self.data['merchant_wait_ms']))
             if self.experiment in (*COMPAT_PAIRS, *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS,
-                                   *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+                                   *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
                 options.append('--mall.order.kafka.compatibility-workers=' + str(self.data['compatibility_workers']))
             if self.experiment in (*KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS,
-                                   *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS) and self.data['kafka_poll_opt']:
+                                   *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS) and self.data['kafka_poll_opt']:
                 options.append('--mall.order.kafka.dlq-concurrency=1')
             if self.experiment in (*ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS,
-                                   *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+                                   *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
                 fast_flag = str(self.data['order_fast_opt']).lower()
                 options.extend([
                     '--mall.internal.http.pooled-client=' + fast_flag,
                     '--mall.order.coupon.direct-bind=' + fast_flag,
                     '--mall.order.payment.cache-active-flag-check=' + fast_flag,
                 ])
-            if self.experiment in (*LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+            if self.experiment in (*LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS,
+                                   *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
                 low_flag = str(self.data['low_write_opt']).lower()
                 options.extend([
                     '--mall.submit.local-inflight=' + low_flag,
@@ -953,7 +1000,7 @@ class EventTrial(WalletCapacityCheckout):
                     '--mall.order.payment.merchant-workers=1',
                     '--mall.order.outbox-poll-ms=500',
                 ])
-            if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS) and self.data['async_batch_opt']:
+            if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS) and self.data['async_batch_opt']:
                 options.extend([
                     '--mall.order.kafka.isolated-concurrency=1',
                     '--mall.order.outbox-poll-ms=500',
@@ -964,6 +1011,13 @@ class EventTrial(WalletCapacityCheckout):
                     '--mall.order.kafka.idle-fetch-wait-ms=2000',
                     '--mall.order.kafka.isolated-fetch-wait-ms=2000',
                 ])
+            if self.experiment in IDLE_CONVERGE_PAIRS:
+                options.append('--mall.order.kafka-durable.lean-allocation-check=' + str(self.data['idle_converge_opt']).lower())
+                if self.data['idle_converge_opt']:
+                    options.extend([
+                        '--mall.order.kafka.idle-fetch-wait-ms=2000',
+                        '--mall.order.kafka.isolated-fetch-wait-ms=2000',
+                    ])
             if self.experiment in ASSIST_PAIRS:
                 options.extend(capture_options(self.data['assist_enabled']))
             if self.experiment in ORDER_PAIRS:
@@ -974,7 +1028,8 @@ class EventTrial(WalletCapacityCheckout):
             options.extend(self.data['coupon_flags'])
             if self.experiment in INDEX_PAIRS:
                 options.append('--mall.coupon.redis-wallet.omit-unused-index-eviction=' + str(self.data['omit_eviction']).lower())
-            if self.experiment in (*LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+            if self.experiment in (*LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS,
+                                   *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
                 low_flag = str(self.data['low_write_opt']).lower()
                 options.extend([
                     '--mall.coupon.redis-wallet.omit-unused-index-eviction=' + low_flag,
@@ -985,7 +1040,7 @@ class EventTrial(WalletCapacityCheckout):
                     '--spring.kafka.listener.concurrency=1',
                     '--mall.coupon.redis-wallet.recovery-ms=1000',
                 ])
-            if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS) and self.data['async_batch_opt']:
+            if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS) and self.data['async_batch_opt']:
                 options.extend([
                     '--mall.coupon.settlement.redemption-concurrency=1',
                     '--mall.coupon.settlement.redemption-fetch-wait-ms=100',
@@ -997,15 +1052,23 @@ class EventTrial(WalletCapacityCheckout):
                     '--spring.kafka.listener.concurrency=1',
                     '--mall.coupon.redis-wallet.concurrency=2',
                 ])
+            if self.experiment in IDLE_CONVERGE_PAIRS:
+                options.append('--mall.coupon.lock.direct-insert=' + str(self.data['idle_converge_opt']).lower())
+                if self.data['idle_converge_opt']:
+                    options.extend([
+                        '--spring.kafka.listener.concurrency=1',
+                        '--mall.coupon.redis-wallet.concurrency=2',
+                    ])
         if self.experiment in HOLD_PAIRS and service == 'gateway':
             options.append('--mall.gateway.payment-priority.hold-recovery=' + str(self.data['hold_recovery']).lower())
         if self.experiment in HEADER_PAIRS and service == 'gateway':
             options.append('--mall.gateway.combine-trace-headers=' + str(self.data['combine_trace']).lower())
         if self.experiment in (*KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS,
-                               *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS) and service == 'gateway':
+                               *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS) and service == 'gateway':
             options.append('--mall.gateway.adaptive.kafka.skip-caught-up-offsets=' + str(self.data['kafka_poll_opt']).lower())
-        if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS,
-                               *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS) and service in ('gateway', 'order', 'coupon', 'seckill'):
+        if (self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS,
+                                *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS)
+                and service in ('gateway', 'order', 'coupon', 'seckill')):
             options.append('--mall.checkout.fast-crypto=' + str(self.data['fast_crypto']).lower())
         if self.experiment in OBSERVED_PAIRS:
             if service == 'order':
@@ -1051,14 +1114,16 @@ class EventTrial(WalletCapacityCheckout):
     def observed_coupon_counters(self, payload):
         readings = super().observed_coupon_counters(payload)
         if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS,
-                               *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+                               *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             require(lab.value(payload, 'mall_checkout_quote_context_fast_crypto') == int(self.data['fast_crypto']),
                     'Unexpected coupon fast crypto setting')
             readings['compact_verified'] = counter(payload, 'mall_checkout_quote_context_compact', 'action="verified"')
-        if self.experiment in (*INDEX_PAIRS, *LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+        if self.experiment in (*INDEX_PAIRS, *LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS,
+                               *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             for outcome in ('eviction_omitted', 'eviction_error', 'redis'):
                 readings['wallet_' + outcome] = counter(payload, 'mall_cache_events', 'cache="wallet"', f'outcome="{outcome}"')
-        if self.experiment in (*LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+        if self.experiment in (*LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS,
+                               *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             require(lab.value(payload, 'mall_coupon_settlement_guarded_enabled') == int(self.data['low_write_opt']),
                     'Unexpected guarded coupon redemption setting')
             readings['guarded_redemption_rows'] = counter(payload, 'mall_coupon_settlement_guarded_rows')
@@ -1067,18 +1132,23 @@ class EventTrial(WalletCapacityCheckout):
             expected_paid = [8] if self.data['lean_poll_opt'] else [4, 4]
             require(lab.assignments(payload, 'coupon-order-paid-group') == expected_paid,
                     'Unexpected coupon order-paid assignment')
-        if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+        if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             enabled = self.data['async_batch_opt']
             expected_paid = [8] if enabled else [4, 4]
             require(lab.assignments(payload, 'coupon-order-paid-group') == expected_paid,
                     'Unexpected coupon order-paid assignment')
             require(lab.value(payload, 'mall_coupon_settlement_redemption_fetch_wait_ms') == (100 if enabled else 0),
                     'Unexpected redemption fetch wait gauge')
-        if self.experiment in LEAN_BROKER_PAIRS:
-            expected_idle = [8] if self.data['lean_broker_opt'] else [4, 4]
+        if self.experiment in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
+            converged = self.data.get('lean_broker_opt') or self.data.get('idle_converge_opt')
+            expected_idle = [8] if converged else [4, 4]
             require(lab.assignments(payload, 'coupon-issue-v2-group') == expected_idle
                     and lab.assignments(payload, 'coupon-claim-consumer-group') == expected_idle,
                     'Unexpected idle coupon assignment')
+        if self.experiment in IDLE_CONVERGE_PAIRS:
+            require(lab.value(payload, 'mall_coupon_lock_direct_insert') == int(self.data['idle_converge_opt']),
+                    'Unexpected direct settlement insert setting')
+            readings['direct_settlement_inserts'] = counter(payload, 'mall_coupon_lock_direct_inserts')
         if self.experiment in FETCH_PAIRS:
             readings.update(coupon_polls(payload))
         return readings
@@ -1086,13 +1156,13 @@ class EventTrial(WalletCapacityCheckout):
     def observed_order_counters(self, payload):
         values = super().observed_order_counters(payload)
         if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS,
-                               *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+                               *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             require(lab.value(payload, 'mall_checkout_quote_context_fast_crypto') == int(self.data['fast_crypto'])
                     and lab.value(payload, 'mall_submit_fast_crypto_enabled') == int(self.data['fast_crypto']),
                     'Unexpected order fast crypto setting')
             values['compact_issued'] = counter(payload, 'mall_checkout_quote_context_compact', 'action="issued"')
         if self.experiment in (*ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS,
-                               *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+                               *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             enabled = self.data['order_fast_opt']
             require(lab.value(payload, 'mall_order_coupon_bind_direct_enabled') == int(enabled)
                     and lab.value(payload, 'mall_order_payment_cache_active_flag_check') == int(enabled),
@@ -1106,7 +1176,8 @@ class EventTrial(WalletCapacityCheckout):
             else:
                 require(lab.value(payload, 'mall_internal_http_pooled_client_enabled') is None,
                         'Unexpected pooled Feign client in control arm')
-        if self.experiment in (*LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+        if self.experiment in (*LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS,
+                               *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             for scope in ('redis', 'local'):
                 values['submit_' + scope] = counter(payload, 'mall_submit_inflight_admitted', f'scope="{scope}"')
             values['submit_scoped_local'] = counter(payload, 'mall_submit_scoped_admitted', 'scope="local"')
@@ -1114,12 +1185,17 @@ class EventTrial(WalletCapacityCheckout):
             expected_merchant = [8] if self.data['lean_poll_opt'] else [4, 4]
             require(lab.assignments(payload, 'order-merchant-posting-v1') == expected_merchant,
                     'Unexpected merchant posting assignment')
-        if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+        if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             require(lab.assignments(payload, 'order-merchant-posting-v1') == [4, 4],
                     'Unexpected merchant posting assignment')
-        if self.experiment in LEAN_BROKER_PAIRS:
+        if self.experiment in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             require(lab.value(payload, 'mall_order_kafka_durable_listener_concurrency') == self.data['durable_concurrency'],
                     'Unexpected durable listener concurrency gauge')
+        if self.experiment in IDLE_CONVERGE_PAIRS:
+            require(lab.value(payload, 'mall_order_kafka_durable_lean_allocation_check') == int(self.data['idle_converge_opt']),
+                    'Unexpected lean allocation check gauge')
+            values['lean_allocation_checks'] = counter(payload, 'mall_order_kafka_durable_lean_allocation_checks')
+            values['direct_single_inserts'] = counter(payload, 'mall_order_kafka_durable_direct_single_inserts')
         if self.experiment in MERCHANT_PAIRS:
             wait = self.data['merchant_wait_ms']
             require(lab.value(payload, 'mall_order_payment_merchant_fetch_wait_ms') == wait
@@ -1155,12 +1231,12 @@ class EventTrial(WalletCapacityCheckout):
     def observed_gateway_counters(self, payload):
         values = super().observed_gateway_counters(payload)
         if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS,
-                               *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+                               *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             require(lab.value(payload, 'mall_gateway_fast_crypto_enabled') == int(self.data['fast_crypto']),
                     'Unexpected gateway fast crypto setting')
             values['direct_verified'] = counter(payload, 'mall_gateway_identity_direct_verified')
         if self.experiment in (*KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS,
-                               *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+                               *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             require(lab.value(payload, 'mall_gateway_delivery_skip_caught_up_offsets') == int(self.data['kafka_poll_opt']),
                     'Unexpected gateway offset skip setting')
             values['gateway_offsets_skipped'] = counter(payload, 'mall_gateway_delivery_offsets_skipped')
@@ -1191,15 +1267,16 @@ class EventTrial(WalletCapacityCheckout):
         counts = super().counters()
         sales = lab.fetch(self.ports['seckill'], 'prometheus')
         counts.update(cloud_paths.sales_counters(
-            sales, self.arm in ('batch', 'lowwrite') or self.experiment in (*LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS)))
+            sales, self.arm in ('batch', 'lowwrite') or self.experiment in (
+                *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS)))
         counts.update(sales_entry_batches=counter(sales, 'mall_seckill_sales_entry_batches'),
                       sales_entry_messages=counter(sales, 'mall_seckill_sales_entry_messages'))
         if self.experiment in (*KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS,
-                               *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+                               *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             require(lab.value(sales, 'mall_seckill_kafka_durable_skip_caught_up_lane_sync') == int(self.data['kafka_poll_opt']),
                     'Unexpected seckill fence lane skip setting')
             counts['fence_lane_syncs_skipped'] = counter(sales, 'mall_seckill_kafka_durable_fence_lane_syncs_skipped')
-        if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS):
+        if self.experiment in (*ASYNC_BATCH_PAIRS, *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS):
             require(lab.value(sales, 'mall_seckill_sales_fetch_wait_ms') == (100 if self.data['async_batch_opt'] else 0),
                     'Unexpected sales fetch wait gauge')
         return counts

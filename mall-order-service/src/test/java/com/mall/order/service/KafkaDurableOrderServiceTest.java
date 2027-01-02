@@ -1027,4 +1027,62 @@ class KafkaDurableOrderServiceTest {
         assertEquals(600L, ordersById.get("OTHER").getActivityId());
         verify(reservations, never()).complete(anyLong(), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
     }
+
+    @Test
+    void leanAllocationCheckUsesLeanProbeDirectSingleInsertAndPreservesReplayAndConflictReasons() {
+        service.configureCombinedCheck(new MockEnvironment()
+                .withProperty("mall.order.kafka-durable.lean-allocation-check", "true"));
+        assertEquals(1.0, registry.get("mall.order.kafka_durable.lean_allocation_check").gauge().value());
+        when(orderMapper.insertSingleStrict(any(SeckillOrder.class))).thenAnswer(inv -> {
+            SeckillOrder o = inv.getArgument(0);
+            ordersById.put(o.getOrderId(), o);
+            return 1;
+        });
+        when(recordMapper.isNewAllocationLean(anyInt(), anyLong(), anyString(), anyLong(), anyLong())).thenReturn(true);
+        when(reservations.readMeta(500L)).thenReturn(new ActivityMeta("redis-kafka-durable", 1L, 5, "run-1"));
+
+        SeckillOrderMessage winner = signed("ORD-LEAN-1", 101L, "req-lean-1", 1L, 1, 1);
+        when(reservations.findReservation(500L, "ORD-LEAN-1")).thenReturn(new ReservationSnapshot(
+                "ORD-LEAN-1", ReservationState.KAFKA_ACKED, 101L, "req-lean-1", 3, 1L, 1, 1, 1L, 0, 1L, winner));
+
+        assertEquals(Outcome.CREATED, service.consume(winner, 0, 1L));
+        verify(recordMapper, never()).isNewAllocation(anyInt(), anyLong(), anyString(), anyLong(), anyLong(), anyString());
+        verify(orderMapper).insertSingleStrict(any(SeckillOrder.class));
+        verify(orderMapper, never()).insert(any(SeckillOrder.class));
+        assertEquals(1.0, registry.get("mall.order.kafka_durable.lean_allocation_checks").counter().count());
+        assertEquals(1.0, registry.get("mall.order.kafka_durable.direct_single_inserts").counter().count());
+
+        assertEquals(Outcome.IDEMPOTENT_REPLAY, service.consume(winner, 0, 1L));
+
+        SeckillOrderMessage idConflict = signed("ORD-LEAN-1", 999L, "req-other", 1L, 2, 1);
+        when(reservations.findReservation(500L, "ORD-LEAN-1")).thenReturn(new ReservationSnapshot(
+                "ORD-LEAN-1", ReservationState.KAFKA_ACKED, 999L, "req-other", 3, 1L, 2, 1, 1L, 0, 2L, idConflict));
+        assertEquals(Outcome.QUARANTINED, service.consume(idConflict, 0, 2L));
+        assertEquals("ORDER_ID_IDENTITY_CONFLICT", quarantineByCoord.get("0:2").quarantineReason());
+
+        SeckillOrderMessage reqConflict = signed("ORD-LEAN-2", 101L, "req-lean-1", 1L, 3, 1);
+        when(reservations.findReservation(500L, "ORD-LEAN-2")).thenReturn(new ReservationSnapshot(
+                "ORD-LEAN-2", ReservationState.KAFKA_ACKED, 101L, "req-lean-1", 3, 1L, 3, 1, 1L, 0, 3L, reqConflict));
+        when(recordMapper.insert(eq("ORD-LEAN-2"), anyLong(), anyLong(), anyString(), anyLong(),
+                anyInt(), anyInt(), anyLong(), anyInt(), anyString(), anyString(), any(), any(), any()))
+                .thenThrow(new DuplicateKeyException("uk_kd_request"));
+        assertEquals(Outcome.QUARANTINED, service.consume(reqConflict, 0, 3L));
+        assertEquals("REQUEST_KEY_ORDER_CONFLICT", quarantineByCoord.get("0:3").quarantineReason());
+
+        var batch = freshBatch();
+        service.configureCombinedCheck(new MockEnvironment()
+                .withProperty("mall.order.kafka-durable.lean-allocation-check", "true"));
+        when(recordMapper.noBlockedAllocation(any())).thenReturn(true);
+        when(orderMapper.insertBatchStrict(any())).thenReturn(2);
+        assertTrue(service.tryCreateBatch(batch));
+        verify(recordMapper).noBlockedAllocation(any());
+        verify(recordMapper, never()).noReplayOrBlockedAllocation(any());
+        assertFalse(service.tryCreateBatch(batch));
+
+        var shardedEnv = new MockEnvironment()
+                .withProperty("mall.order.kafka-durable.lean-allocation-check", "true");
+        shardedEnv.setActiveProfiles("sharding");
+        service.configureCombinedCheck(shardedEnv);
+        assertEquals(0.0, registry.get("mall.order.kafka_durable.lean_allocation_check").gauge().value());
+    }
 }

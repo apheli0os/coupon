@@ -252,6 +252,9 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     @Insert("INSERT INTO " + BATCH_ORDER_VALUES)
     int insertBatchStrict(@Param("orders") List<SeckillOrder> orders);
 
+    @Insert("INSERT INTO " + BATCH_ORDER_VALUES)
+    int insertSingleStrict(@Param("order") SeckillOrder order);
+
     @Select("""
             <script>
             SELECT order_id, user_id, activity_id, stock_bucket FROM seckill_order

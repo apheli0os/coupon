@@ -114,6 +114,7 @@ ExactOwnerAcknowledgment == Ackable \subseteq Sent
 ConfirmedOnlyAfterDelivery == acknowledged \subseteq delivered
 SkipLockedNeverAcksLocked == (acknowledged \cap locked) = {}
 PendingRecorded == pending \cup acknowledged = IF inserted THEN Ids ELSE First
+DirectInsertPreservesExactPending == inserted => (4 \in pending \/ 4 \in acknowledged)
 AckMetricsExact ==
     /\ ackRows = Cardinality(acknowledged)
     /\ ackBatches <= ackRows
