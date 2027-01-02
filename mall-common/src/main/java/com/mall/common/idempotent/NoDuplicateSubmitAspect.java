@@ -21,6 +21,7 @@ import org.aspectj.lang.reflect.MethodSignature;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
@@ -77,8 +78,10 @@ public class NoDuplicateSubmitAspect {
     private final ObjectProvider<ObjectMapper> objectMapperProvider;
     private final Set<String> inFlight = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<Method, String> methodSignatures = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Boolean> scopedLocalFlags = new ConcurrentHashMap<>();
     private volatile boolean localInFlight;
     private volatile boolean fastCrypto;
+    private volatile Environment environment;
     private volatile boolean redisCached;
     private volatile StringRedisTemplate cachedRedisTemplate;
     private volatile boolean metricsCached;
@@ -86,6 +89,7 @@ public class NoDuplicateSubmitAspect {
     private volatile boolean mapperCached;
     private volatile ObjectMapper cachedObjectMapper;
     private Counter localAdmitted;
+    private Counter scopedLocalAdmitted;
     private Counter redisAdmitted;
 
     @Autowired
@@ -105,9 +109,16 @@ public class NoDuplicateSubmitAspect {
         MeterRegistry registry = registries.getIfAvailable();
         if (registry != null) {
             localAdmitted = registry.counter("mall.submit.inflight.admitted", "scope", "local");
+            scopedLocalAdmitted = registry.counter("mall.submit.scoped.admitted", "scope", "local");
             redisAdmitted = registry.counter("mall.submit.inflight.admitted", "scope", "redis");
             registry.gauge("mall.submit.fast_crypto.enabled", this, aspect -> aspect.fastCrypto ? 1.0 : 0.0);
         }
+    }
+
+    @Autowired(required = false)
+    void configureEnvironment(ObjectProvider<Environment> environments) {
+        environment = environments == null ? null : environments.getIfAvailable();
+        scopedLocalFlags.clear();
     }
 
     @Autowired
@@ -118,14 +129,18 @@ public class NoDuplicateSubmitAspect {
     @Around("@annotation(noDuplicateSubmit)")
     public Object around(ProceedingJoinPoint joinPoint, NoDuplicateSubmit noDuplicateSubmit) throws Throwable {
         boolean eligible = noDuplicateSubmit.allowLocalInFlight() && noDuplicateSubmit.unlockOnFinish();
-        if (eligible && localInFlight) {
+        String localProperty = noDuplicateSubmit.localProperty();
+        boolean scoped = StringUtils.hasText(localProperty);
+        boolean useLocal = eligible && (scoped ? isScopedLocalEnabled(localProperty) : localInFlight);
+        if (useLocal) {
             String key = buildKey(joinPoint);
             if (!inFlight.add(key)) {
                 throw duplicate(noDuplicateSubmit);
             }
             try {
-                if (localAdmitted != null) {
-                    localAdmitted.increment();
+                Counter counter = scoped ? scopedLocalAdmitted : localAdmitted;
+                if (counter != null) {
+                    counter.increment();
                 }
                 return joinPoint.proceed();
             } finally {
@@ -151,7 +166,7 @@ public class NoDuplicateSubmitAspect {
         }
         boolean release = noDuplicateSubmit.unlockOnFinish();
         try {
-            if (eligible && Boolean.TRUE.equals(acquired) && redisAdmitted != null) {
+            if (eligible && !scoped && Boolean.TRUE.equals(acquired) && redisAdmitted != null) {
                 redisAdmitted.increment();
             }
             return joinPoint.proceed();
@@ -163,6 +178,14 @@ public class NoDuplicateSubmitAspect {
                 releaseQuietly(redisTemplate, key, token);
             }
         }
+    }
+
+    private boolean isScopedLocalEnabled(String propertyName) {
+        Environment env = environment;
+        if (env == null) {
+            return false;
+        }
+        return scopedLocalFlags.computeIfAbsent(propertyName, name -> env.getProperty(name, Boolean.class, false));
     }
 
     private BizException duplicate(NoDuplicateSubmit rule) {

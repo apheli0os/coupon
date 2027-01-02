@@ -165,7 +165,10 @@ public class OrderController {
     }
 
     @PostMapping("/{orderId}/apply-coupon")
-    @NoDuplicateSubmit(unlockOnFinish = true)
+    @NoDuplicateSubmit(
+            unlockOnFinish = true,
+            allowLocalInFlight = true,
+            localProperty = "mall.order.coupon.local-inflight-submit")
     public R<SeckillOrder> applyCoupon(
             @PathVariable String orderId,
             @Valid @RequestBody OrderApplyCouponDTO dto) {

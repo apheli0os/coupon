@@ -34,6 +34,7 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Finish) /\ WF_vars(Respond)
 Truthful == (reply = "waiting" \/ reply = result) /\ ((debit = 1) <=> (result = "paid" \/ peer # "idle"))
 SingleCommit == debit \in 0..1 /\ publications = debit
 LocalCleanup == local => worker = "idle" /\ ((result = "unknown") <=> (owner = 1))
+ScopedLocalSafe == local => (debit \in 0..1 /\ publications = debit /\ worker = "idle")
 SuccessorSafe == [][owner = 2 => owner' = 2]_vars
 BoundedDependency == <>(reply # "waiting")
 ====

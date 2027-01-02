@@ -123,6 +123,12 @@ Verify the offset-skip and fence-lane-skip gauges and counters on each clean sta
 
 Verify the pooled client, direct bind and cached active-flag gauges and counters on each clean stage. Compare `apply-coupon` latency, `mall_internal_http:lockCoupon` latency, `seckill_order` SQL counts, per-service CPU, checkout/payment P99 and full accounting conservation across matched clean tiers. Remove the overrides to restore default behavior.
 
+## Low-write Redis and guarded redemption reduction
+
+`component-event-low-write` and its `-reverse` variant stack the fast-crypto, Kafka polling and order fast-path settings on both arms and isolate five redundant write/read reductions: `mall.submit.local-inflight=true` (local in-flight guard on `payWithReceipt`), `mall.order.coupon.local-inflight-submit=true` (dedicated scoped local in-flight guard on `applyCoupon`), `mall.coupon.redis-wallet.omit-unused-index-eviction=true` (skip unused ZSet invalidations under the direct-read Redis wallet trial), `mall.coupon.settlement.guarded-redemption=true` (direct guarded bulk updates on coupon redemption without prior settlement reads), and `mall.seckill.sales.fast-insert=true` (direct guarded sales update and batch contribution insert on durable admissions).
+
+Verify local submit, scoped submit, omitted wallet eviction, guarded redemption and fast sales gauges and counters on each clean stage. Compare `bind_entry`/`bind_unlock`/`pay_entry`/`pay_unlock`, gateway `redis_decision`, coupon/seckill SQL counts, per-service CPU, checkout/payment P99 and full accounting conservation across matched clean tiers. Remove the overrides to restore default behavior.
+
 ## Merchant posting fetch
 
 `component-event-merchant` and `component-event-merchant-reverse` vary only `mall.order.payment.merchant-fetch-wait-ms` between 0 and 64 in opposite orders. Zero inherits the original consumer settings. A positive override through 100 ms requires merged polls and a merchant batch limit above one. It requests at least 4 KiB per broker fetch until the broker wait expires. Scheduling and processing can add further delay. The bound applies to fetching, not the time to post.

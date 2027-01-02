@@ -40,9 +40,10 @@ HEADER_PAIRS = ('component-event-headers', 'component-event-headers-reverse')
 CRYPTO_PAIRS = ('component-event-crypto', 'component-event-crypto-reverse')
 KAFKA_POLL_PAIRS = ('component-event-kafka-poll', 'component-event-kafka-poll-reverse')
 ORDER_FAST_PAIRS = ('component-event-order-fast', 'component-event-order-fast-reverse')
+LOW_WRITE_PAIRS = ('component-event-low-write', 'component-event-low-write-reverse')
 PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS, *SUBMIT_PAIRS, *INDEX_PAIRS, *SHARE_PAIRS, *COMPAT_PAIRS,
                  *ASSIST_PAIRS, *BROKER_PAIRS, *ORDER_PAIRS, *MERCHANT_PAIRS, *HEADER_PAIRS, *CRYPTO_PAIRS,
-                 *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS)
+                 *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS)
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -63,12 +64,12 @@ def resolve_batch_profile():
 def batch_profile_options(profile, service):
     require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded', 'hold',
                         'local', 'omit', 'shared', 'compact', 'assist', 'broker-c1', 'fill', 'offset', 'singlelane',
-                        'merchant', 'uncompressed', 'headers', 'crypto', 'kafkapoll', 'orderfast'),
+                        'merchant', 'uncompressed', 'headers', 'crypto', 'kafkapoll', 'orderfast', 'lowwrite'),
             'Unsupported checkout batch profile')
     if service == 'order':
         return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack')).lower()]
     if service == 'seckill':
-        return ['--mall.seckill.sales.fast-insert=' + str(profile == 'batch').lower()]
+        return ['--mall.seckill.sales.fast-insert=' + str(profile in ('batch', 'lowwrite')).lower()]
     return []
 
 

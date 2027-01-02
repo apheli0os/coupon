@@ -198,6 +198,12 @@ class EventComparisonTest(unittest.TestCase):
                     t.data['kafka_poll_opt'] = True
                     t.data['order_fast_opt'] = arm == 'orderfast'
                     t.data['compatibility_workers'] = 1
+                if suite in pair.LOW_WRITE_PAIRS:
+                    t.data['fast_crypto'] = True
+                    t.data['kafka_poll_opt'] = True
+                    t.data['order_fast_opt'] = True
+                    t.data['low_write_opt'] = arm == 'lowwrite'
+                    t.data['compatibility_workers'] = 1
                 with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
                     order = t.service_options('order', 'order', 23183)
                     gateway = t.service_options('gateway', 'gateway', 23180)
@@ -206,16 +212,22 @@ class EventComparisonTest(unittest.TestCase):
                 expected_order = cloud_background.settings(True)
                 if suite in pair.MERCHANT_PAIRS:
                     expected_order.append('--mall.order.payment.merchant-fetch-wait-ms=' + ('64' if arm == 'merchant' else '0'))
-                if suite in (*pair.COMPAT_PAIRS, *pair.KAFKA_POLL_PAIRS, *pair.ORDER_FAST_PAIRS):
-                    expected_order.append('--mall.order.kafka.compatibility-workers=' + ('1' if arm in ('compact', 'kafkapoll') or suite in pair.ORDER_FAST_PAIRS else '8'))
-                if (suite in pair.KAFKA_POLL_PAIRS and arm == 'kafkapoll') or suite in pair.ORDER_FAST_PAIRS:
+                if suite in (*pair.COMPAT_PAIRS, *pair.KAFKA_POLL_PAIRS, *pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS):
+                    expected_order.append('--mall.order.kafka.compatibility-workers=' + ('1' if arm in ('compact', 'kafkapoll') or suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS) else '8'))
+                if (suite in pair.KAFKA_POLL_PAIRS and arm == 'kafkapoll') or suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS):
                     expected_order.append('--mall.order.kafka.dlq-concurrency=1')
-                if suite in pair.ORDER_FAST_PAIRS:
-                    ff = str(arm == 'orderfast').lower()
+                if suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS):
+                    ff = str(arm == 'orderfast' or suite in pair.LOW_WRITE_PAIRS).lower()
                     expected_order.extend([
                         '--mall.internal.http.pooled-client=' + ff,
                         '--mall.order.coupon.direct-bind=' + ff,
                         '--mall.order.payment.cache-active-flag-check=' + ff,
+                    ])
+                if suite in pair.LOW_WRITE_PAIRS:
+                    lf = str(arm == 'lowwrite').lower()
+                    expected_order.extend([
+                        '--mall.submit.local-inflight=' + lf,
+                        '--mall.order.coupon.local-inflight-submit=' + lf,
                     ])
                 if suite in pair.ASSIST_PAIRS:
                     flag = str(arm == 'assist').lower()
@@ -230,7 +242,7 @@ class EventComparisonTest(unittest.TestCase):
                                            f'--mall.order.kafka-durable.group-offsets={offset}'])
                 if suite in pair.CRYPTO_PAIRS:
                     expected_order.append('--mall.checkout.fast-crypto=' + str(arm == 'crypto').lower())
-                if suite in (*pair.KAFKA_POLL_PAIRS, *pair.ORDER_FAST_PAIRS):
+                if suite in (*pair.KAFKA_POLL_PAIRS, *pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS):
                     expected_order.append('--mall.checkout.fast-crypto=true')
                 self.assertEqual(expected_order, order[:-1])
                 self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm == 'reuse').lower(), order[-1])
@@ -242,7 +254,7 @@ class EventComparisonTest(unittest.TestCase):
                 if suite in pair.KAFKA_POLL_PAIRS:
                     expected_flags.insert(0, '--mall.checkout.fast-crypto=true')
                     expected_flags.insert(0, '--mall.gateway.adaptive.kafka.skip-caught-up-offsets=' + str(arm == 'kafkapoll').lower())
-                if suite in pair.ORDER_FAST_PAIRS:
+                if suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS):
                     expected_flags.insert(0, '--mall.checkout.fast-crypto=true')
                     expected_flags.insert(0, '--mall.gateway.adaptive.kafka.skip-caught-up-offsets=true')
                 if suite in pair.CRYPTO_PAIRS:
@@ -733,3 +745,25 @@ class EventComparisonTest(unittest.TestCase):
                 pair.verify_order_fast(dict(planned=10, delta=bad), True)
         with self.assertRaises(RuntimeError):
             pair.verify_order_fast(dict(planned=10, delta=dict(direct_coupon_binds=1, active_flag_skipped=0)), False)
+
+    def test_low_write_pair_options_and_verification(self):
+        first, reverse = pair.LOW_WRITE_PAIRS
+        self.assertEqual(('baseline', 'lowwrite'), pair.PROFILES[first])
+        self.assertEqual(('lowwrite', 'baseline'), pair.PROFILES[reverse])
+        good_on = dict(submit_local=10, submit_redis=0, submit_scoped_local=10,
+                       wallet_eviction_omitted=10, wallet_eviction_error=0, wallet_redis=0,
+                       guarded_redemption_rows=8, guarded_redemption_batches=2)
+        good_off = dict(submit_local=0, submit_redis=10, submit_scoped_local=0,
+                        wallet_eviction_omitted=0, wallet_eviction_error=0, wallet_redis=0,
+                        guarded_redemption_rows=0, guarded_redemption_batches=0)
+        pair.verify_low_write(dict(planned=10, delta=good_on), True)
+        pair.verify_low_write(dict(planned=10, delta=good_off), False)
+        for key, bad_val in (('submit_local', 9), ('submit_redis', 1), ('submit_scoped_local', 9),
+                             ('wallet_eviction_omitted', 9), ('wallet_eviction_error', 1),
+                             ('guarded_redemption_rows', 0), ('guarded_redemption_batches', 0)):
+            with self.assertRaises(RuntimeError):
+                pair.verify_low_write(dict(planned=10, delta=good_on | {key: bad_val}), True)
+        for key, bad_val in (('submit_local', 1), ('submit_redis', 9), ('submit_scoped_local', 1),
+                             ('wallet_eviction_omitted', 1), ('guarded_redemption_rows', 1)):
+            with self.assertRaises(RuntimeError):
+                pair.verify_low_write(dict(planned=10, delta=good_off | {key: bad_val}), False)

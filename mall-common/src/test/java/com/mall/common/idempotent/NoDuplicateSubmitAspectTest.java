@@ -13,9 +13,11 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.aop.aspectj.annotation.AspectJProxyFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.core.env.Environment;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.validation.BindingResult;
 import org.springframework.web.context.request.RequestContextHolder;
@@ -65,6 +67,11 @@ class NoDuplicateSubmitAspectTest {
         @NoDuplicateSubmit(unlockOnFinish = true)
         public String unlockAfterMethod(String arg) {
             return "unlocked:" + arg;
+        }
+
+        @NoDuplicateSubmit(unlockOnFinish = true, allowLocalInFlight = true, localProperty = "mall.test.scoped.local")
+        public String scopedReceive(String arg) {
+            return "scoped:" + arg;
         }
     }
 
@@ -310,6 +317,75 @@ class NoDuplicateSubmitAspectTest {
         } finally {
             baseline.close();
             fast.close();
+            registry.close();
+        }
+    }
+
+    @Test
+    void scopedLocalPropertyControlsEndpointIndependentlyWithoutAffectingDefaultCounters() throws Throwable {
+        var registry = new SimpleMeterRegistry();
+        var redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> ops = mock();
+        when(redis.opsForValue()).thenReturn(ops);
+        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
+        var aspect = new NoDuplicateSubmitAspect(providerOf(redis), providerOf(null), providerOf(null));
+        aspect.configureInFlight(true, providerOf(registry));
+        var factory = new AspectJProxyFactory(new TargetBean());
+        factory.addAspect(aspect);
+        TargetBean target = factory.getProxy();
+        UserContext.set(701L, "USER");
+        try {
+            assertEquals("scoped:no-env", target.scopedReceive("no-env"));
+            verify(ops, times(1)).setIfAbsent(anyString(), anyString(), any(Duration.class));
+            assertEquals(0.0, registry.get("mall.submit.inflight.admitted").tag("scope", "redis").counter().count());
+            assertEquals(0.0, registry.get("mall.submit.scoped.admitted").tag("scope", "local").counter().count());
+
+            aspect.configureEnvironment(providerOf((Environment) new MockEnvironment()));
+            assertEquals("scoped:off", target.scopedReceive("off"));
+            verify(ops, times(2)).setIfAbsent(anyString(), anyString(), any(Duration.class));
+            assertEquals(0.0, registry.get("mall.submit.inflight.admitted").tag("scope", "redis").counter().count());
+            assertEquals(0.0, registry.get("mall.submit.scoped.admitted").tag("scope", "local").counter().count());
+
+            aspect.configureEnvironment(providerOf((Environment) new MockEnvironment()
+                    .withProperty("mall.test.scoped.local", "true")));
+            assertEquals("scoped:on", target.scopedReceive("on"));
+            verify(ops, times(2)).setIfAbsent(anyString(), anyString(), any(Duration.class));
+            assertEquals(1.0, registry.get("mall.submit.scoped.admitted").tag("scope", "local").counter().count());
+            assertEquals(0.0, registry.get("mall.submit.inflight.admitted").tag("scope", "local").counter().count());
+
+            var annotation = TargetBean.class.getDeclaredMethod("scopedReceive", String.class)
+                    .getAnnotation(NoDuplicateSubmit.class);
+            var held = submission("busy");
+            var entered = new CountDownLatch(1);
+            var resume = new CountDownLatch(1);
+            when(held.proceed()).thenAnswer(call -> {
+                entered.countDown();
+                assertTrue(resume.await(5, TimeUnit.SECONDS));
+                throw new IllegalStateException("fail");
+            });
+            var executor = Executors.newSingleThreadExecutor();
+            try {
+                var pending = executor.submit(() -> {
+                    UserContext.set(701L, "USER");
+                    try {
+                        assertThrows(IllegalStateException.class, () -> aspect.around(held, annotation));
+                    } finally {
+                        UserContext.clear();
+                    }
+                });
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                var duplicate = assertThrows(BizException.class, () -> aspect.around(submission("busy"), annotation));
+                assertEquals(ResultCode.DUPLICATE_SUBMIT.getCode(), duplicate.getCode());
+                resume.countDown();
+                pending.get(5, TimeUnit.SECONDS);
+                assertEquals("busy", aspect.around(submission("busy"), annotation));
+                assertEquals(3.0, registry.get("mall.submit.scoped.admitted").tag("scope", "local").counter().count());
+            } finally {
+                resume.countDown();
+                executor.shutdownNow();
+            }
+        } finally {
+            aspect.close();
             registry.close();
         }
     }
