@@ -238,15 +238,37 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
         this.dataSource = dataSource;
         this.lockMetrics = CouponLockMetrics.of(meterRegistry, combinedPrefetchEnabled);
         this.combinedPrefetchEnabled = combinedPrefetchEnabled;
-        if (meterRegistry != null) {
-            meterRegistry.gauge("mall.coupon.lock.direct_insert", this, service -> service.directInsert ? 1.0 : 0.0);
-            this.directInserts = meterRegistry.counter("mall.coupon.lock.direct_inserts");
-        } else {
-            this.directInserts = null;
-        }
+        this.directInserts = registerDirectInsertMetrics(meterRegistry);
         expirationTransaction = new TransactionTemplate(
                 Objects.requireNonNull(transactionTemplate.getTransactionManager()), transactionTemplate);
         expirationTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    }
+
+    private Counter registerDirectInsertMetrics(MeterRegistry meterRegistry) {
+        if (meterRegistry == null) {
+            return null;
+        }
+        try {
+            meterRegistry.gauge("mall.coupon.lock.direct_insert", this, service -> service.directInsert ? 1.0 : 0.0);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+        try {
+            return meterRegistry.counter("mall.coupon.lock.direct_inserts");
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private void recordDirectInsert() {
+        if (directInserts == null) {
+            return;
+        }
+        try {
+            directInserts.increment();
+        } catch (RuntimeException ignored) {
+            return;
+        }
     }
 
     private static MeterRegistry resolveMeterRegistry(ObjectProvider<MeterRegistry> meterRegistryProvider) {
@@ -345,9 +367,7 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
                             if (settlementMapper.insertLocked(settlement) != 1) {
                                 throw new IllegalStateException("Unexpected coupon settlement insert count");
                             }
-                            if (directInserts != null) {
-                                directInserts.increment();
-                            }
+                            recordDirectInsert();
                         } else {
                             settlementMapper.insert(settlement);
                         }
