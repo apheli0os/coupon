@@ -183,12 +183,16 @@ class EventComparisonTest(unittest.TestCase):
                     t.data['assist_enabled'] = arm == 'assist'
                 if suite in pair.ORDER_PAIRS:
                     t.data['create_settings'] = pair.order_settings(arm)
+                if suite in pair.MERCHANT_PAIRS:
+                    t.data['merchant_wait_ms'] = 64 if arm == 'merchant' else 0
                 with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
                     order = t.service_options('order', 'order', 23183)
                     gateway = t.service_options('gateway', 'gateway', 23180)
                 if suite in pair.SUBMIT_PAIRS:
                     self.assertEqual('--mall.submit.local-inflight=' + str(arm == 'local').lower(), order.pop())
                 expected_order = cloud_background.settings(True)
+                if suite in pair.MERCHANT_PAIRS:
+                    expected_order.append('--mall.order.payment.merchant-fetch-wait-ms=' + ('64' if arm == 'merchant' else '0'))
                 if suite in pair.COMPAT_PAIRS:
                     expected_order.append('--mall.order.kafka.compatibility-workers=' + ('1' if arm == 'compact' else '8'))
                 if suite in pair.ASSIST_PAIRS:
@@ -294,6 +298,24 @@ class EventComparisonTest(unittest.TestCase):
         for change in (dict(activity_partitions=4), dict(topic_partitions=1), dict(verified_records=100)):
             with self.assertRaises(RuntimeError):
                 pair.validate_width(arm | dict(stages=[stage | dict(partition_evidence=proof | change)]), 1)
+
+    def test_merchant_fetch_evidence_requires_every_posting_and_distinguishes_duplicates(self):
+        self.assertEqual(('baseline', 'merchant'), pair.PROFILES[pair.MERCHANT_PAIRS[0]])
+        self.assertEqual(('merchant', 'baseline'), pair.PROFILES[pair.MERCHANT_PAIRS[1]])
+        row = dict(planned=20, verified_payments=20, final_counts=dict(postings=20),
+                   delta=dict(poll_calls=5, poll_merged=3, poll_records=21, timestamp_unusable=0, posted=20,
+                              read_timeout=1), requests=dict(payment_lookup=21),
+                   timers=dict(order={'mall_order_payment_merchant_created_to_listener': dict(count=21, mean_ms=30),
+                                      'mall_order_payment_merchant_transaction': dict(count=5, mean_ms=3),
+                                      'mall_order_db_payment_commit:apply:ok': dict(count=5)}),
+                   sql_statements={'mall_order:INSERT:order_payment_ledger': dict(count=5)})
+        self.assertEqual(dict(polls=5, merged=3, records=21, commits=5, inserts=5, posted=20, fetch_ms=30,
+                              transaction_ms=3, timeouts=1, reads=21), pair.merchant_cost(row, complete=True))
+        for delta in (dict(posted=19), dict(poll_calls=0), dict(poll_records=20), dict(timestamp_unusable=1)):
+            with self.assertRaises(RuntimeError):
+                pair.merchant_cost(row | dict(delta=row['delta'] | delta), complete=True)
+        with self.assertRaises(RuntimeError):
+            pair.merchant_cost(row | dict(sql_statements={}), complete=True)
 
     def test_final_order_positions_require_all_partitions_and_empty_uncommitted_logs(self):
         ends = [0, 0, 1, 2, 4, 5, 7, 8]

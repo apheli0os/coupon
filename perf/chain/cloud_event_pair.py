@@ -14,7 +14,7 @@ from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
     ACK_PAIR, ASSIST_PAIRS, BROKER_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS,
     EVENT_PAIR, FETCH_PAIRS,
-    HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, ORDER_FETCH, ORDER_OFFSET, ORDER_PAIRS,
+    HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, MERCHANT_PAIRS, ORDER_FETCH, ORDER_OFFSET, ORDER_PAIRS,
     ORDER_WIDTH, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
@@ -54,6 +54,8 @@ PROFILES = {
     ORDER_OFFSET[1]: ('offset', 'baseline'),
     ORDER_WIDTH[0]: ('baseline', 'singlelane'),
     ORDER_WIDTH[1]: ('singlelane', 'baseline'),
+    MERCHANT_PAIRS[0]: ('baseline', 'merchant'),
+    MERCHANT_PAIRS[1]: ('merchant', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -273,6 +275,10 @@ def validate_arms(control, trial):
         for arm in (control, trial):
             require(arm['create_settings'] == order_settings(arm['batch_profile'])
                     and arm['group_positions'] == arm['end_offsets']['current'], 'Missing final order group evidence')
+    if suite in MERCHANT_PAIRS:
+        for arm, wait in ((control, 0), (trial, 64)):
+            require(arm.get('merchant_wait_ms') == wait and arm.get('merge_merchant_poll') is True
+                    and arm.get('await_posting') is True, 'Unexpected merchant lookup or fetch setting')
     if suite in BROKER_PAIRS:
         for arm, expected in ((control, []), (trial, lab.compilation_flags('smoke'))):
             assert_compilation_profile(arm['application_compilation_flags'], False)
@@ -398,6 +404,24 @@ def creation_cost(row, complete=False):
                 create_ms=latency.get('mean_ms'))
 
 
+def merchant_cost(row, complete=False):
+    delta, timers = row['delta'], row['timers']['order']
+    polls, merged, records = (delta[k] for k in ('poll_calls', 'poll_merged', 'poll_records'))
+    received = timers.get('mall_order_payment_merchant_created_to_listener', {})
+    transactions = timers.get('mall_order_payment_merchant_transaction', {})
+    commits = timers.get('mall_order_db_payment_commit:apply:ok', {}).get('count', 0)
+    inserts = row['sql_statements'].get('mall_order:INSERT:order_payment_ledger', {}).get('count', 0)
+    if complete:
+        require(row['planned'] == row['verified_payments'] == row['final_counts']['postings'] == delta['posted']
+                and records >= delta['posted'] > 0 and 0 <= merged <= polls <= records <= 64 * polls
+                and received.get('count') == records and delta['timestamp_unusable'] == 0
+                and 0 < inserts <= commits <= transactions.get('count', 0)
+                and inserts * 16 >= delta['posted'], 'Incomplete merchant posting evidence')
+    return dict(polls=polls, merged=merged, records=records, commits=commits, inserts=inserts,
+                posted=delta['posted'], fetch_ms=received.get('mean_ms'), transaction_ms=transactions.get('mean_ms'),
+                timeouts=delta['read_timeout'], reads=row['requests'].get('payment_lookup', 0))
+
+
 def event_counts(row):
     delta = row['delta']
     sql = row['sql_statements']
@@ -430,6 +454,8 @@ def paired_rates(control, trial):
             counts = row['event_counts']
             if data['experiment'] in ORDER_PAIRS:
                 require(row.get('creation_cost') == creation_cost(row, complete=True), 'Changed order creation evidence')
+            if data['experiment'] in MERCHANT_PAIRS:
+                require(row.get('merchant_cost') == merchant_cost(row, complete=True), 'Changed merchant evidence')
             if data['experiment'] in ASSIST_PAIRS:
                 require(row.get('live_capture') == live_capture(row, data['assist_enabled']), 'Invalid live capture evidence')
             if data['experiment'] in INDEX_PAIRS:
@@ -533,6 +559,8 @@ class EventTrial(WalletCapacityCheckout):
         if suite in ORDER_PAIRS:
             self.data['create_settings'] = order_settings(profile)
             self.record_samples = []
+        if suite in MERCHANT_PAIRS:
+            self.data['merchant_wait_ms'] = 64 if profile == 'merchant' else 0
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -577,6 +605,8 @@ class EventTrial(WalletCapacityCheckout):
         options = super().service_options(service, name, port)
         if self.idle_pair and service == 'order':
             options.extend(self.data['background_order_flags'])
+            if self.experiment in MERCHANT_PAIRS:
+                options.append('--mall.order.payment.merchant-fetch-wait-ms=' + str(self.data['merchant_wait_ms']))
             if self.experiment in COMPAT_PAIRS:
                 options.append('--mall.order.kafka.compatibility-workers=' + str(self.data['compatibility_workers']))
             if self.experiment in ASSIST_PAIRS:
@@ -640,6 +670,11 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_order_counters(self, payload):
         values = super().observed_order_counters(payload)
+        if self.experiment in MERCHANT_PAIRS:
+            wait = self.data['merchant_wait_ms']
+            require(lab.value(payload, 'mall_order_payment_merchant_fetch_wait_ms') == wait
+                    and lab.value(payload, 'mall_order_payment_merchant_fetch_min_bytes') == (4096 if wait else 0),
+                    'Unverified merchant fetch override')
         if self.experiment in ORDER_PAIRS:
             values.update(cloud_background.durable_counters(payload, **self.data['create_settings'],
                                                             record_samples=self.record_samples))
@@ -702,6 +737,8 @@ class EventTrial(WalletCapacityCheckout):
         for row in self.data['stages']:
             if self.experiment in ORDER_PAIRS:
                 row['creation_cost'] = creation_cost(row)
+            if self.experiment in MERCHANT_PAIRS:
+                row['merchant_cost'] = merchant_cost(row)
             if self.experiment in ASSIST_PAIRS:
                 row['live_capture'] = live_capture(row, self.data['assist_enabled'])
             if self.experiment in INDEX_PAIRS:

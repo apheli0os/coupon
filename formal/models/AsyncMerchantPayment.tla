@@ -101,11 +101,18 @@ SenderFull ==
 
 PublishMsg ==
     /\ asyncV2 /\ nextAttempt = "due" /\ mq = "empty"
-    /\ mq' = "msg"
+    /\ mq' \in {"msg", "fetching"}
     /\ nextAttempt' = "waiting"
     /\ acked' = FALSE
     /\ UNCHANGED <<asyncV2, orderIdentity, now, order, channel, amount, ledger,
                    coupon, stock, captured, refunded, paidEvent, capturedAt, settledAt, batchVars>>
+
+FetchReady ==
+    /\ asyncV2 /\ mq = "fetching"
+    /\ mq' = "msg"
+    /\ UNCHANGED <<asyncV2, orderIdentity, now, order, channel, amount, ledger,
+                   nextAttempt, acked, coupon, stock, captured, refunded,
+                   paidEvent, capturedAt, settledAt, batchVars>>
 
 LoseMsg ==
     /\ asyncV2 /\ mq \in {"msg", "dup"}
@@ -122,7 +129,7 @@ DupMsg ==
                    captured, refunded, paidEvent, capturedAt, settledAt, batchVars>>
 
 AckMsg ==
-    /\ asyncV2 /\ mq \in {"msg", "dup"} /\ ~acked
+    /\ asyncV2 /\ mq \in {"fetching", "msg", "dup"} /\ ~acked
     /\ acked' = TRUE
     /\ UNCHANGED mq
     /\ UNCHANGED <<asyncV2, orderIdentity, now, order, channel, amount, ledger,
@@ -263,7 +270,7 @@ ReplayBatch(id) ==
 CoreNext ==
     \/ ReadPendingReceipt
     \/ Tick \/ ApplyCoupon \/ DebitAsyncV2 \/ DebitSync
-    \/ SenderFull \/ PublishMsg \/ LoseMsg \/ DupMsg \/ AckMsg \/ DbRetryDue
+    \/ SenderFull \/ PublishMsg \/ FetchReady \/ LoseMsg \/ DupMsg \/ AckMsg \/ DbRetryDue
     \/ ChannelReverse \/ SettleFromDb("owner") \/ SettleFromDb("other")
     \/ SettleSync("owner") \/ SettleSync("other")
     \/ CompensateRefund \/ ExpireOrder \/ CancelOrder \/ ReleaseStock \/ ReplaySettled
@@ -279,6 +286,7 @@ Next == CoreNext \/ BatchNext
 Spec ==
     Init /\ [][Next]_vars
     /\ WF_vars(PublishMsg)
+    /\ WF_vars(FetchReady)
     /\ WF_vars(DbRetryDue)
     /\ SF_vars(SettleFromDb("owner"))
     /\ WF_vars(SettleSync("owner"))
@@ -299,6 +307,9 @@ DebitedAtomicCommit ==
     order = "debited" =>
         (asyncV2 /\ channel # "empty" /\ orderIdentity = "owned"
          /\ nextAttempt \in {"due", "waiting"})
+
+FetchRetainsObligation ==
+    mq = "fetching" => (order = "debited" /\ ledger = "empty" /\ nextAttempt = "waiting" /\ paidEvent = 0)
 
 DebitedBlocksStockRelease ==
     order = "debited" => stock = "held"

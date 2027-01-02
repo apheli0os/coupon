@@ -93,6 +93,12 @@ Check `broker_compilers` against all three running processes. Read `broker_sched
 
 The topic retains eight partitions and eight consumers. Both arms use one coupon inventory authority, the same admission and payment settings, ordered batches and synchronous offsets. Compare verified order rows per database commit, listener wait, charge latency and successful throughput at matching clean rates. Reconcile the routed order records and all eight final group positions before interpreting results.
 
+## Merchant posting fetch
+
+`component-event-merchant` and `component-event-merchant-reverse` vary only `mall.order.payment.merchant-fetch-wait-ms` between 0 and 64 in opposite orders. Zero inherits the original consumer settings. A positive override through 100 ms requires merged polls and a merchant batch limit above one. It requests at least 4 KiB per broker fetch until the broker wait expires. Scheduling and processing can add further delay. The bound applies to fetching, not the time to post.
+
+Both arms retain per-buyer charge receipts, merchant status reads, two posting consumers, the 16-row transaction limit, synchronous offset commits and reconciliation after expiry. Check poll sizes, ledger inserts and commits per thousand distinct postings. Compare capture and posting tails separately. A lower commit count alone cannot establish a capacity gain. Set the wait to zero to restore inherited behavior.
+
 ## Capture under live checkout
 
 `component-event-assist` and `component-event-assist-reverse` run guarded V2 debit for all buyers. The control uses single transactions. The other arm enables 16-row guarded capture batches with a second leader available when a full deferred prefix waits. Both retain the gateway, Redis submission guard, confirmed coupon and amount, 16-row asynchronous merchant posting, posting read and reconciliation. Neither the wallet nor order is prebuilt.
