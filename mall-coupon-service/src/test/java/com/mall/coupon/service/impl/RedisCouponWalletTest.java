@@ -35,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -604,6 +605,15 @@ class RedisCouponWalletTest {
         assertEquals(List.of(101L, 102L), marks.stream().map(event -> event.getLong("claim")).sorted().toList());
         assertEquals(51L, marks.get(0).getLong("template"));
         assertEquals(marks.get(0).getLong("epochMillis"), marks.get(1).getLong("epochMillis"));
+    }
+
+    @Test
+    void walletKafkaListenerDeclaresDedicatedConcurrencyOverride() throws NoSuchMethodException {
+        var listener = RedisWalletKafka.class.getMethod("onTasks", List.class)
+                .getAnnotation(KafkaListener.class);
+        assertNotNull(listener);
+        assertEquals("${mall.coupon.redis-wallet.concurrency:${spring.kafka.listener.concurrency:2}}",
+                listener.concurrency());
     }
 
     private double metric(String operation) {

@@ -240,6 +240,9 @@ RecoveryRespectsTime == [][
   \A k \in Keys : Recover(k) => state[k] \in {"due", "elapsedDue"}
 ]_vars
 
+WalletConcurrencyPreservesDelivery ==
+  \A k \in enqueued : ids[k] # 0 /\ state[k] \in (Queued \cup Committed \cup {"lost", "exception"})
+
 RetainedGrantsRecover ==
   \A k \in Keys : (state[k] \in Queued) ~> (state[k] \in (Committed \cup {"lost", "exception"}))
 ====

@@ -141,6 +141,12 @@ Verify partition assignments for wallet, sales, merchant posting and coupon paid
 
 Verify buyer-facing assignments stay `[1, 1]` and `[4, 4]` while async `seckill-sold-counter-group` and `coupon-order-paid-group` converge to `[16]` and `[8]` with `fetch_wait_ms=100` gauges on treatment. Compare MySQL commit totals, `seckill_admission_receipt` and outbox SQL counts, three-broker Kafka CPU, checkout/payment P99 and full accounting conservation across matched clean tiers. Remove the overrides to restore default behavior.
 
+## Lean broker polling and consumer convergence
+
+`component-event-lean-broker` and its `-reverse` variant stack the fast-crypto, Kafka polling, order fast-path, low-write and non-blocking async-batch settings on both arms and isolate remaining Kafka broker polling overhead: `mall.order.kafka-durable.concurrency=4` (four durable order consumers covering all eight partitions with `subBatchPerPartition=true`), `spring.kafka.listener.concurrency=1` with dedicated `mall.coupon.redis-wallet.concurrency=2` on the coupon service (keeping buyer-facing `wallet [1, 1]` and `order-merchant-posting-v1 [4, 4]` fixed while halving the four idle coupon consumer groups), and 1 byte / 2,000 ms long-poll fetches on idle and low-traffic listeners (`order` compatibility/DLQ/isolated, `coupon` idle/wallet, and `seckill` cancel/isolation).
+
+Verify buyer-facing `wallet [1, 1]`, `order-merchant-posting-v1 [4, 4]`, `coupon-order-paid-group [8]` and `seckill-sold-counter-group [16]` remain identical across arms while `order-kafka-durable-v1-group` converges from `[1]*8` to `[2, 2, 2, 2]` and idle coupon groups converge from `[4, 4]` to `[8]`. Compare three-broker Kafka CPU, idle consumer fetch rates, application CPU per paid order, checkout/payment P99 and full accounting conservation across matched clean tiers. Remove the overrides to restore default behavior.
+
 ## Merchant posting fetch
 
 `component-event-merchant` and `component-event-merchant-reverse` vary only `mall.order.payment.merchant-fetch-wait-ms` between 0 and 64 in opposite orders. Zero inherits the original consumer settings. A positive override through 100 ms requires merged polls and a merchant batch limit above one. It requests at least 4 KiB per broker fetch until the broker wait expires. Scheduling and processing can add further delay. The bound applies to fetching, not the time to post.

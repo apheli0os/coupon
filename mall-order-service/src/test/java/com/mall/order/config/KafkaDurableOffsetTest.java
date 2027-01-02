@@ -195,7 +195,10 @@ class KafkaDurableOffsetTest {
 
     @Test
     void dlqFactoryRespectsOptionalConcurrencyOverrideAndRejectsNegativeValues() {
-        runner.withPropertyValues("spring.kafka.listener.concurrency=8", "mall.order.kafka.dlq-concurrency=1")
+        runner.withPropertyValues(
+                        "spring.kafka.listener.concurrency=8",
+                        "mall.order.kafka.dlq-concurrency=1",
+                        "mall.order.kafka.idle-fetch-wait-ms=2000")
                 .run(context -> {
                     assertThat(context.getStartupFailure()).isNull();
                     var factory = (ConcurrentKafkaListenerContainerFactory<?, ?>) context
@@ -203,9 +206,16 @@ class KafkaDurableOffsetTest {
                     var container = (org.springframework.kafka.listener.ConcurrentMessageListenerContainer<?, ?>) factory
                             .createContainer("dlq-topic");
                     assertEquals(1, container.getConcurrency());
+                    var props = container.getContainerProperties().getKafkaConsumerProperties();
+                    assertEquals("1", props.getProperty(org.apache.kafka.clients.consumer.ConsumerConfig.FETCH_MIN_BYTES_CONFIG));
+                    assertEquals("2000", props.getProperty(org.apache.kafka.clients.consumer.ConsumerConfig.FETCH_MAX_WAIT_MS_CONFIG));
                 });
         var config = new KafkaConfig();
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
-                () -> config.dlqKafkaListenerContainerFactory(mock(), mock(), -1));
+                () -> config.dlqKafkaListenerContainerFactory(mock(), mock(), -1, 0));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> config.dlqKafkaListenerContainerFactory(mock(), mock(), 1, -1));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> config.dlqKafkaListenerContainerFactory(mock(), mock(), 1, 2501));
     }
 }

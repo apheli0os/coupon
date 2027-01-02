@@ -87,6 +87,7 @@ final class RedisWalletKafka {
     }
 
     @KafkaListener(id = LISTENER, topics = TOPIC, groupId = "coupon-wallet-grant-v1-group",
+            concurrency = "${mall.coupon.redis-wallet.concurrency:${spring.kafka.listener.concurrency:2}}",
             properties = {"max.poll.records=256",
                     "fetch.min.bytes=${mall.coupon.redis-wallet.fetch-min-bytes:4096}",
                     "fetch.max.wait.ms=${mall.coupon.redis-wallet.fetch-max-wait-ms:8}",

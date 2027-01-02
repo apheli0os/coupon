@@ -15,12 +15,12 @@ DURABLE_COUNTERS = (
 )
 
 
-def settings(extended):
+def settings(extended, wait_ms=500):
     result = []
     for prefix, original in (('', 32768), ('durable-', 16384)):
         base = '--mall.order.kafka.' + prefix + 'fetch-'
         result.extend([base + 'min-bytes=' + str(1 if extended else original),
-                       base + 'max-wait-ms=' + str(500 if extended else 20)])
+                       base + 'max-wait-ms=' + str(wait_ms if extended else 20)])
     return result
 
 
@@ -48,12 +48,14 @@ def observe_offsets(name, expected_orders=None):
     return offsets(raw, expected_orders)
 
 
-def counters(payload, compatibility=8):
+def counters(payload, compatibility=8, current_concurrency=8):
     require(compatibility in (1, 8), 'Unexpected compatibility worker count')
-    if compatibility == 8:
+    require(current_concurrency in (4, 8), 'Unexpected durable worker count')
+    current_layout = [8 // current_concurrency] * current_concurrency
+    if compatibility == 8 and current_concurrency == 8:
         return group_counters(payload, GROUPS, [1] * 8)
-    return (group_counters(payload, {k: GROUPS[k] for k in ('legacy', 'sql')}, [8])
-            | group_counters(payload, {'current': GROUPS['current']}, [1] * 8))
+    return (group_counters(payload, {k: GROUPS[k] for k in ('legacy', 'sql')}, [8 // compatibility] * compatibility)
+            | group_counters(payload, {'current': GROUPS['current']}, current_layout))
 
 
 def group_counters(payload, groups, layout):
@@ -91,15 +93,16 @@ def activity(delta, groups=GROUPS, concurrency=8, compatibility=None):
     return totals
 
 
-def idle(before, after, seconds, compatibility=8):
+def idle(before, after, seconds, compatibility=8, current_concurrency=8):
     require(before.keys() == after.keys() and seconds >= 4, 'Unstable idle consumer observation')
-    totals = activity({key: after[key] - count for key, count in before.items()}, compatibility=compatibility)
+    totals = activity({key: after[key] - count for key, count in before.items()},
+                      concurrency=current_concurrency, compatibility=compatibility)
     require(all(group['fetch'] > 0 for group in totals.values()), 'Expected live polling consumers')
     return dict(seconds=round(seconds, 3), activity=totals)
 
 
-def stage(row, compatibility=8):
-    totals = activity(row['delta'], compatibility=compatibility)
+def stage(row, compatibility=8, current_concurrency=8):
+    totals = activity(row['delta'], concurrency=current_concurrency, compatibility=compatibility)
     if row['kind'] == 'probe':
         require(all(group['fetch'] > 0 for group in totals.values()), 'Missing consumer fetch activity')
     return totals

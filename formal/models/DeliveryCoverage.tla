@@ -128,4 +128,7 @@ CaughtUpOffsetSkipPreservesReadiness ==
                     /\ end >= earliest
                     /\ end - end = 0
                     /\ ~Overdue(end, end, freshOffset, noFresh)
+DurableConcurrencyCoversAllPartitions ==
+    /\ CompatibilityUniquePartitionCoverage
+    /\ (Allowed => Covered(evidence))
 ====

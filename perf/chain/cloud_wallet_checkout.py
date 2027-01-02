@@ -416,6 +416,9 @@ class WalletCheckout(lab.Runner):
     def expected_wallet_assignment(self):
         return WALLET_ASSIGNMENT
 
+    def expected_order_assignment(self):
+        return ORDER_ASSIGNMENT
+
     def expected_sales_assignment(self):
         return SALES_ASSIGNMENT
 
@@ -434,7 +437,7 @@ class WalletCheckout(lab.Runner):
         expected_priority = lab.PRIORITY_MODES[self.data['payment_priority']]
         extra = dict(
             wallet_assignments=int(self.data['wallet_assignment'] == self.expected_wallet_assignment()),
-            order_assignments=int(self.data['order_assignment'] == ORDER_ASSIGNMENT),
+            order_assignments=int(self.data['order_assignment'] == self.expected_order_assignment()),
             sales_assignments=int(self.data['sales_assignment'] == self.expected_sales_assignment()),
             partitions=int(matched_partitions),
             order_covered=lab.value(gateway, 'mall_gateway_delivery_covered', f'group="{lab.GROUP}"'),
@@ -536,7 +539,7 @@ class WalletCheckout(lab.Runner):
         require(lab.value(payload, 'mall_order_kafka_durable_activity_partitions') == self.lanes
                 and lab.value(payload, 'mall_order_kafka_durable_topic_partitions') == TOPIC_PARTITIONS,
                 'Unexpected order activity partition setting')
-        require(lab.order_assignment(payload) == ORDER_ASSIGNMENT, 'Order partition assignments changed')
+        require(lab.order_assignment(payload) == self.expected_order_assignment(), 'Order partition assignments changed')
         if self.is_trade():
             require(lab.value(payload, 'mall_order_payment_merchant_batch_limit') == 16, 'Wrong merchant batch limit')
             delay = self.data.get('outbox_wake_delay_ms', 25)

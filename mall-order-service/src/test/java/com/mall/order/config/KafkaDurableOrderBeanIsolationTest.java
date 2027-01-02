@@ -520,7 +520,7 @@ class KafkaDurableOrderBeanIsolationTest {
     void failedHeadOfPartitionIsSoughtEvenAfterRepeatedDeserializationAndDatabaseFailures() {
         ConsumerFactory<Object, Object> consumerFactory = mock(ConsumerFactory.class);
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory = new KafkaConfig().kafkaDurableOrderListenerFactory(
-                consumerFactory, mock(ConcurrentKafkaListenerContainerFactoryConfigurer.class), 0, mock(MeterRegistry.class));
+                consumerFactory, mock(ConcurrentKafkaListenerContainerFactoryConfigurer.class), 0, 0, mock(MeterRegistry.class));
         factory.setConsumerFactory(consumerFactory);
         var container = factory.createContainer("orders");
         var properties = container.getContainerProperties();
@@ -541,6 +541,29 @@ class KafkaDurableOrderBeanIsolationTest {
             }
         }
         verify(consumer, times(14)).seek(new TopicPartition("orders", 0), 8L);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void configuresOptionalDurableOrderConcurrencyWithValidation() {
+        runnerWithOrderYaml()
+                .withPropertyValues(
+                        "SECKILL_ADMISSION_MODE=redis-kafka-durable",
+                        "mall.order.kafka-durable.batch-enabled=true",
+                        "mall.order.kafka-durable.concurrency=4")
+                .run(context -> {
+                    assertNull(context.getStartupFailure());
+                    var factory = (ConcurrentKafkaListenerContainerFactory<Object, Object>) context
+                            .getBean("kafkaDurableOrderListenerFactory");
+                    factory.setConsumerFactory(context.getBean(ConsumerFactory.class));
+                    var container = factory.createContainer(CommonConstant.MQ_TOPIC_KAFKA_DURABLE_ORDER);
+                    assertEquals(4, container.getConcurrency());
+                });
+        var config = new KafkaConfig();
+        assertThrows(IllegalArgumentException.class, () -> config.kafkaDurableOrderListenerFactory(
+                mock(), mock(), 0, -1, mock(MeterRegistry.class)));
+        assertThrows(IllegalArgumentException.class, () -> config.kafkaDurableOrderListenerFactory(
+                mock(), mock(), 0, 9, mock(MeterRegistry.class)));
     }
 
     @Test

@@ -175,8 +175,10 @@ class EventComparisonTest(unittest.TestCase):
             for arm in pair.PROFILES[suite]:
                 t = pair.EventTrial.__new__(pair.EventTrial)
                 t.experiment, t.idle_pair = suite, True
-                t.data = dict(background_order_flags=cloud_background.settings(True), hold_recovery=arm == 'hold', local_submit=arm == 'local',
-                              early_intake=arm == 'early', reuse_created=arm in ('reuse', 'leanpoll', 'asyncbatch'))
+                t.data = dict(background_order_flags=cloud_background.settings(True, wait_ms=2000 if suite in pair.LEAN_BROKER_PAIRS and arm == 'leanbroker' else 500),
+                              hold_recovery=arm == 'hold', local_submit=arm == 'local',
+                              early_intake=arm == 'early',
+                              reuse_created=suite in pair.LEAN_BROKER_PAIRS or arm in ('reuse', 'leanpoll', 'asyncbatch'))
                 if suite in pair.COMPAT_PAIRS:
                     t.data['compatibility_workers'] = 1 if arm == 'compact' else 8
                 if suite in pair.ASSIST_PAIRS:
@@ -218,27 +220,37 @@ class EventComparisonTest(unittest.TestCase):
                     t.data['low_write_opt'] = True
                     t.data['async_batch_opt'] = arm == 'asyncbatch'
                     t.data['compatibility_workers'] = 1
+                if suite in pair.LEAN_BROKER_PAIRS:
+                    t.data['fast_crypto'] = True
+                    t.data['kafka_poll_opt'] = True
+                    t.data['order_fast_opt'] = True
+                    t.data['low_write_opt'] = True
+                    t.data['async_batch_opt'] = True
+                    t.data['lean_broker_opt'] = arm == 'leanbroker'
+                    t.data['durable_concurrency'] = 4 if arm == 'leanbroker' else 8
+                    t.data['compatibility_workers'] = 1
                 with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
                     order = t.service_options('order', 'order', 23183)
                     gateway = t.service_options('gateway', 'gateway', 23180)
                 if suite in pair.SUBMIT_PAIRS:
                     self.assertEqual('--mall.submit.local-inflight=' + str(arm == 'local').lower(), order.pop())
-                expected_order = cloud_background.settings(True)
+                expected_order = cloud_background.settings(True, wait_ms=2000 if suite in pair.LEAN_BROKER_PAIRS and arm == 'leanbroker' else 500)
                 if suite in pair.MERCHANT_PAIRS:
                     expected_order.append('--mall.order.payment.merchant-fetch-wait-ms=' + ('64' if arm == 'merchant' else '0'))
-                if suite in (*pair.COMPAT_PAIRS, *pair.KAFKA_POLL_PAIRS, *pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS):
-                    expected_order.append('--mall.order.kafka.compatibility-workers=' + ('1' if arm in ('compact', 'kafkapoll') or suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS) else '8'))
-                if (suite in pair.KAFKA_POLL_PAIRS and arm == 'kafkapoll') or suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS):
+                if suite in (*pair.COMPAT_PAIRS, *pair.KAFKA_POLL_PAIRS, *pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS,
+                             *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS):
+                    expected_order.append('--mall.order.kafka.compatibility-workers=' + ('1' if arm in ('compact', 'kafkapoll') or suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS) else '8'))
+                if (suite in pair.KAFKA_POLL_PAIRS and arm == 'kafkapoll') or suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS):
                     expected_order.append('--mall.order.kafka.dlq-concurrency=1')
-                if suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS):
-                    ff = str(arm == 'orderfast' or suite in (*pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS)).lower()
+                if suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS):
+                    ff = str(arm == 'orderfast' or suite in (*pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS)).lower()
                     expected_order.extend([
                         '--mall.internal.http.pooled-client=' + ff,
                         '--mall.order.coupon.direct-bind=' + ff,
                         '--mall.order.payment.cache-active-flag-check=' + ff,
                     ])
-                if suite in (*pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS):
-                    lf = str(arm == 'lowwrite' or suite in (*pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS)).lower()
+                if suite in (*pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS):
+                    lf = str(arm == 'lowwrite' or suite in (*pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS)).lower()
                     expected_order.extend([
                         '--mall.submit.local-inflight=' + lf,
                         '--mall.order.coupon.local-inflight-submit=' + lf,
@@ -249,10 +261,16 @@ class EventComparisonTest(unittest.TestCase):
                         '--mall.order.payment.merchant-workers=1',
                         '--mall.order.outbox-poll-ms=500',
                     ])
-                if suite in pair.ASYNC_BATCH_PAIRS and arm == 'asyncbatch':
+                if (suite in pair.ASYNC_BATCH_PAIRS and arm == 'asyncbatch') or suite in pair.LEAN_BROKER_PAIRS:
                     expected_order.extend([
                         '--mall.order.kafka.isolated-concurrency=1',
                         '--mall.order.outbox-poll-ms=500',
+                    ])
+                if suite in pair.LEAN_BROKER_PAIRS and arm == 'leanbroker':
+                    expected_order.extend([
+                        '--mall.order.kafka-durable.concurrency=4',
+                        '--mall.order.kafka.idle-fetch-wait-ms=2000',
+                        '--mall.order.kafka.isolated-fetch-wait-ms=2000',
                     ])
                 if suite in pair.ASSIST_PAIRS:
                     flag = str(arm == 'assist').lower()
@@ -267,10 +285,11 @@ class EventComparisonTest(unittest.TestCase):
                                            f'--mall.order.kafka-durable.group-offsets={offset}'])
                 if suite in pair.CRYPTO_PAIRS:
                     expected_order.append('--mall.checkout.fast-crypto=' + str(arm == 'crypto').lower())
-                if suite in (*pair.KAFKA_POLL_PAIRS, *pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS):
+                if suite in (*pair.KAFKA_POLL_PAIRS, *pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS,
+                             *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS):
                     expected_order.append('--mall.checkout.fast-crypto=true')
                 self.assertEqual(expected_order, order[:-1])
-                self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm in ('reuse', 'leanpoll', 'asyncbatch')).lower(), order[-1])
+                self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(suite in pair.LEAN_BROKER_PAIRS or arm in ('reuse', 'leanpoll', 'asyncbatch')).lower(), order[-1])
                 expected_flags = ['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()]
                 if suite in pair.HOLD_PAIRS:
                     expected_flags.insert(0, '--mall.gateway.payment-priority.hold-recovery=' + str(arm == 'hold').lower())
@@ -279,7 +298,8 @@ class EventComparisonTest(unittest.TestCase):
                 if suite in pair.KAFKA_POLL_PAIRS:
                     expected_flags.insert(0, '--mall.checkout.fast-crypto=true')
                     expected_flags.insert(0, '--mall.gateway.adaptive.kafka.skip-caught-up-offsets=' + str(arm == 'kafkapoll').lower())
-                if suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS):
+                if suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS,
+                             *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS):
                     expected_flags.insert(0, '--mall.checkout.fast-crypto=true')
                     expected_flags.insert(0, '--mall.gateway.adaptive.kafka.skip-caught-up-offsets=true')
                 if suite in pair.CRYPTO_PAIRS:
@@ -839,4 +859,36 @@ class EventComparisonTest(unittest.TestCase):
             self.assertEqual(enabled, '--mall.coupon.settlement.redemption-concurrency=1' in coupon)
             self.assertEqual(enabled, '--mall.coupon.settlement.redemption-fetch-wait-ms=100' in coupon)
             self.assertNotIn('--spring.kafka.listener.concurrency=1', coupon)
+            self.assertNotIn('--mall.order.payment.merchant-workers=1', order)
+
+    def test_lean_broker_pair_converges_durable_and_idle_consumers_while_keeping_wallet_and_merchant(self):
+        first, reverse = pair.LEAN_BROKER_PAIRS
+        self.assertEqual(('baseline', 'leanbroker'), pair.PROFILES[first])
+        self.assertEqual(('leanbroker', 'baseline'), pair.PROFILES[reverse])
+        for arm, enabled in (('baseline', False), ('leanbroker', True)):
+            t = pair.EventTrial.__new__(pair.EventTrial)
+            t.experiment, t.arm, t.idle_pair, t.batch_profile = first, arm, True, arm
+            t.data = dict(
+                background_order_flags=cloud_background.settings(True, wait_ms=2000 if enabled else 500),
+                fast_crypto=True, kafka_poll_opt=True, order_fast_opt=True, low_write_opt=True,
+                async_batch_opt=True, lean_broker_opt=enabled, durable_concurrency=4 if enabled else 8,
+                compatibility_workers=1, early_intake=False, reuse_created=True,
+                coupon_flags=pair.coupon_fetch_flags(True, wallet=True, wait_ms=2000 if enabled else 500))
+            self.assertEqual([1, 1], t.expected_wallet_assignment())
+            self.assertEqual([2, 2, 2, 2] if enabled else [1] * 8, t.expected_order_assignment())
+            self.assertEqual([16], t.expected_sales_assignment())
+            self.assertEqual(['--mall.order.outbox-combined-ack=true'], t.batch_service_options('order'))
+            self.assertEqual(['--mall.seckill.sales.fast-insert=true'], t.batch_service_options('seckill'))
+            with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
+                seckill = t.service_options('seckill', 'seckill', 23182)
+                coupon = t.service_options('coupon', 'coupon', 23181)
+                order = t.service_options('order', 'order', 23183)
+            self.assertEqual(enabled, '--mall.order.kafka-durable.concurrency=4' in order)
+            self.assertEqual(enabled, '--mall.order.kafka.idle-fetch-wait-ms=2000' in order)
+            self.assertEqual(enabled, '--mall.order.kafka.isolated-fetch-wait-ms=2000' in order)
+            self.assertEqual(enabled, '--spring.kafka.listener.concurrency=1' in coupon)
+            self.assertEqual(enabled, '--mall.coupon.redis-wallet.concurrency=2' in coupon)
+            self.assertEqual(enabled, '--spring.kafka.consumer.properties[fetch.max.wait.ms]=2000' in seckill)
+            self.assertIn('--mall.coupon.settlement.redemption-concurrency=1', coupon)
+            self.assertIn('--mall.seckill.sales.concurrency=1', seckill)
             self.assertNotIn('--mall.order.payment.merchant-workers=1', order)
