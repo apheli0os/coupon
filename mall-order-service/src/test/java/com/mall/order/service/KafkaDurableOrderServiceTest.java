@@ -1110,7 +1110,7 @@ class KafkaDurableOrderServiceTest {
 
         var attempts = new java.util.concurrent.atomic.AtomicInteger();
         var rolledBack = new java.util.concurrent.atomic.AtomicBoolean();
-        when(tx.execute(any())).thenAnswer(invocation -> {
+        org.mockito.Mockito.doAnswer(invocation -> {
             org.springframework.transaction.support.TransactionCallback<?> cb = invocation.getArgument(0);
             var status = new org.springframework.transaction.support.SimpleTransactionStatus();
             attempts.incrementAndGet();
@@ -1119,7 +1119,7 @@ class KafkaDurableOrderServiceTest {
                 rolledBack.set(status.isRollbackOnly());
             }
             return result;
-        });
+        }).when(tx).execute(any());
         when(recordMapper.isNewAllocationLean(0, 1L, "ORD-RACE-1", 500L, 101L)).thenReturn(true);
         when(recordMapper.insert(eq("ORD-RACE-1"), anyLong(), anyLong(), anyString(), anyLong(),
                 anyInt(), anyInt(), anyLong(), anyInt(), anyString(), anyString(), any(), any(), any()))
