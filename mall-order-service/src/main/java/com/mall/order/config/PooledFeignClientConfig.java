@@ -4,7 +4,6 @@ import com.mall.common.trace.JavaHttpFeignClient;
 import feign.Client;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.cloud.client.loadbalancer.LoadBalancerClient;
 import org.springframework.cloud.loadbalancer.support.LoadBalancerClientFactory;
@@ -17,14 +16,16 @@ import org.springframework.context.annotation.Configuration;
 public class PooledFeignClientConfig {
 
     @Bean
-    @ConditionalOnBean(LoadBalancerClient.class)
     public Client feignClient(
-            LoadBalancerClient loadBalancerClient,
-            LoadBalancerClientFactory loadBalancerClientFactory,
+            ObjectProvider<LoadBalancerClient> loadBalancerClient,
+            ObjectProvider<LoadBalancerClientFactory> loadBalancerClientFactory,
             ObjectProvider<MeterRegistry> meters) {
-        return new FeignBlockingLoadBalancerClient(
-                new JavaHttpFeignClient(meters.getIfAvailable()),
-                loadBalancerClient,
-                loadBalancerClientFactory);
+        Client delegate = new JavaHttpFeignClient(meters.getIfAvailable());
+        LoadBalancerClient lb = loadBalancerClient.getIfAvailable();
+        LoadBalancerClientFactory factory = loadBalancerClientFactory.getIfAvailable();
+        if (lb != null && factory != null) {
+            return new FeignBlockingLoadBalancerClient(delegate, lb, factory);
+        }
+        return delegate;
     }
 }
