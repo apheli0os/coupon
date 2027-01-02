@@ -317,6 +317,8 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-servlet-reverse', ('wide2p', 'catchup2p')),
                             ('component-wallet-lanes', ('catchup2p', 'lanes2p')),
                             ('component-wallet-lanes-reverse', ('lanes2p', 'catchup2p')),
+                            ('component-wallet-reuse', ('catchup2p', 'reuse2p')),
+                            ('component-wallet-reuse-reverse', ('reuse2p', 'catchup2p')),
                             ('component-wallet-ladder', ('catchup2p',)),
                             ('component-wallet-ramp', ('catchup2p',)),
                             ('component-wallet-grace', ('kafka2p', 'grace2p')),
@@ -333,14 +335,17 @@ class DirectWalletTest(unittest.TestCase):
                 plan = trial.wallet_plan(False, False)
                 fixed = suite in trial.commit_clock.TARGET
                 ladder = {'component-wallet-ladder': 'bounded', 'component-wallet-ramp': 'ramp'}.get(suite)
+                if suite in ('component-wallet-reuse', 'component-wallet-reuse-reverse'):
+                    ladder = 'paired-ramp'
                 if fixed:
                     primer = (('primer', 1000, 30),) if suite in trial.commit_clock.PRIMED else ()
-                    if ladder == 'ramp':
+                    if ladder in ('ramp', 'paired-ramp'):
                         primer = tuple(('probe', rate, 30) for rate in (600, 1000, 2000, 3000))
                     expected_fixed = (('warmup', 10, 30), ('ready', 100, 15), *primer,
                                       ('probe', 4000, 30), ('steady', 4000, 60))
                     if ladder:
                         expected_fixed += (('probe', 6000, 30), ('probe', 8000, 30), ('probe', 10000, 15))
+                    if len(arms) == 1:
                         with self.assertRaisesRegex(RuntimeError, 'requires two arms'):
                             trial.compare([])
                     self.assertEqual(expected_fixed, plan)
@@ -368,10 +373,11 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual('4000' if fixed else None, env.get('WALLET_FIXED_TARGET'))
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
                     self.assertEqual(256 if arm == 'wide2p' else 128, runner.servlet_limit)
-                    self.assertEqual(arm in ('intake2p', 'pool2p', 'prime2p', 'catchup2p', 'wide2p', 'lanes2p'),
+                    self.assertEqual(arm in ('intake2p', 'pool2p', 'prime2p', 'catchup2p', 'wide2p', 'lanes2p', 'reuse2p'),
                                      env.get('WALLET_INTAKE_ONLY') == 'true')
-                    self.assertEqual('1000' if arm in ('prime2p', 'catchup2p', 'wide2p', 'lanes2p') else None, env.get('WALLET_PRIME'))
-                    self.assertEqual('bounded' if arm in ('catchup2p', 'wide2p', 'lanes2p') else None, env.get('WALLET_CATCHUP'))
+                    bounded = arm in ('catchup2p', 'wide2p', 'lanes2p', 'reuse2p')
+                    self.assertEqual('1000' if bounded or arm == 'prime2p' else None, env.get('WALLET_PRIME'))
+                    self.assertEqual('bounded' if bounded else None, env.get('WALLET_CATCHUP'))
                     if suite in trial.commit_clock.PRIME:
                         self.assertEqual('true', env['WALLET_HTTP_TRACE'])
                         observed = trial.wallet_plan(False, False, arm)
@@ -385,7 +391,7 @@ class DirectWalletTest(unittest.TestCase):
                         options.remove('--server.tomcat.accesslog.directory=' + str(runner.directory))
                     self.assertEqual('1536' if arm == 'pool2p' else None, env.get('WALLET_PRECONNECT'))
                     queued = arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p', 'pool2p', 'grace2p',
-                                     'prime2p', 'refresh2p', 'catchup2p', 'wide2p', 'lanes2p')
+                                     'prime2p', 'refresh2p', 'catchup2p', 'wide2p', 'lanes2p', 'reuse2p')
                     wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm == 'redis24' or queued else '8')
                     self.assertIn(wake, options)
                     switch = '--mall.coupon.redis-wallet.kafka=true'
@@ -405,9 +411,23 @@ class DirectWalletTest(unittest.TestCase):
                         options.remove('--mall.coupon.redis-wallet.partitions=' + ('8' if arm == 'kafka24' else '2'))
                     if arm == 'lanes2p':
                         options.remove('--mall.coupon.redis-wallet.admission-lanes=2')
+                    if ladder == 'paired-ramp':
+                        self.assertEqual(suite, env['SUITE'])
+                        limit = 10000 if arm == 'reuse2p' else 100
+                        options.remove('--server.tomcat.max-keep-alive-requests=' + str(limit))
                     profiles.append([option for option in options if option != wake])
-                if set(arms).intersection(('redis24', 'kafka2p', 'pool2p', 'prime2p', 'wide2p', 'lanes2p')):
+                if set(arms).intersection(('redis24', 'kafka2p', 'pool2p', 'prime2p', 'wide2p', 'lanes2p', 'reuse2p')):
                     self.assertEqual(*profiles)
+
+    def test_live_connection_reuse_requires_the_assigned_connector_and_limit(self):
+        for second in (False, True):
+            for arm, limit in (('reuse2p', 10000), ('catchup2p', 100)):
+                probe = dict(available=True, port=24181 if second else 23181, requests=limit)
+                data = dict(issuer_keep_alive_requests=limit, second_stack=second, keep_alive_probe=probe)
+                trial.verify_keep_alive(data, arm)
+                for wrong in (dict(available=False), dict(requests=limit + 1), dict(port=23183)):
+                    with self.assertRaises(RuntimeError):
+                        trial.verify_keep_alive(data | dict(keep_alive_probe=probe | wrong), arm)
 
     def test_warm_wallet_lanes_require_observed_traffic_and_identical_worker_budgets(self):
         observed = dict(threads=128, pool=16)

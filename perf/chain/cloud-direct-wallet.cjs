@@ -31,15 +31,21 @@ function redisScaleAllowed(env) {
     && env.WALLET_CEILING === undefined && env.WALLET_AUTH === undefined
     && env.WALLET_STEADY === undefined && env.WALLET_BURST_RATE === undefined;
 }
+const pairedRampSuites = new Set(['component-wallet-reuse', 'component-wallet-reuse-reverse']);
 function validComparison(env) {
   if (env.WALLET_PRECONNECT !== undefined && !preconnectAllowed(env)) return false;
   if (env.WALLET_PRIME !== undefined &&
       (env.WALLET_PRIME !== '1000' || env.WALLET_FIXED_TARGET !== '4000' || env.WALLET_HTTP_TRACE !== 'true')) return false;
   if (env.WALLET_CATCHUP !== undefined &&
       (env.WALLET_CATCHUP !== 'bounded' || env.WALLET_PRIME !== '1000' || env.WALLET_INTAKE_ONLY !== 'true')) return false;
-  if (env.WALLET_LADDER !== undefined &&
-      (!['bounded', 'ramp'].includes(env.WALLET_LADDER) || env.WALLET_CATCHUP !== 'bounded'
-        || env.CHECKOUT_SECOND_STACK === 'true')) return false;
+  if (env.WALLET_LADDER !== undefined) {
+    if (env.WALLET_CATCHUP !== 'bounded') return false;
+    if (env.WALLET_LADDER === 'paired-ramp') {
+      if (!pairedRampSuites.has(env.SUITE) || !['false', 'true'].includes(env.CHECKOUT_SECOND_STACK)) return false;
+    } else if (!['bounded', 'ramp'].includes(env.WALLET_LADDER) || env.CHECKOUT_SECOND_STACK === 'true') {
+      return false;
+    }
+  }
   if (env.WALLET_HTTP_TRACE === undefined) return true;
   return env.WALLET_HTTP_TRACE === 'true' && env.WALLET_COMMIT_CLOCK === 'true'
     && env.WALLET_KAFKA_PAIR === 'true' && env.WALLET_ARM === 'redis'
@@ -88,7 +94,7 @@ function selectedPlan(env) {
     if (env.WALLET_KAFKA_PAIR !== 'true' || env.WALLET_ARM !== 'redis' || env.WALLET_SCHEDULE !== undefined
         || !redisScaleAllowed(env)) throw new Error('invalid_clock_profile');
     if (env.WALLET_LADDER === 'bounded') return ladderPlan;
-    if (env.WALLET_LADDER === 'ramp') return clockPlan;
+    if (env.WALLET_LADDER === 'ramp' || env.WALLET_LADDER === 'paired-ramp') return clockPlan;
     if (env.WALLET_PRIME === '1000') return primeTargetPlan;
     return env.WALLET_FIXED_TARGET ? targetPlan : clockPlan;
   }
@@ -307,9 +313,10 @@ async function measure(args, arm, env = process.env, deps = {}) {
     const send = intake ? (user, path, key, written) => submitOnly(take(user), path, key, written, clock, tracedRequest, options)
       : target ? (user, path, key, written) => directPost(take(user), path, key, written, clock, sendRequest, options)
       : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock, transport, pause, env);
+    const rampLadder = env.WALLET_LADDER === 'ramp' || env.WALLET_LADDER === 'paired-ramp';
     const boundedCatchup = env.WALLET_CATCHUP === 'bounded'
-      && (rate === 4000 || (['bounded', 'ramp'].includes(env.WALLET_LADDER) && ladderCatchupRates.has(rate)));
-    const flushCatchup = env.WALLET_CATCHUP === 'bounded' && env.WALLET_LADDER === 'ramp'
+      && (rate === 4000 || ((env.WALLET_LADDER === 'bounded' || rampLadder) && ladderCatchupRates.has(rate)));
+    const flushCatchup = env.WALLET_CATCHUP === 'bounded' && rampLadder
       && (rate === 2000 || rate === 3000) && seconds === 30;
     const catchupArgs = boundedCatchup ? ['bounded'] : flushCatchup ? ['flush'] : [];
     const result = await runDrive(first, rate, seconds, template, send, clock.clock, undefined, undefined,

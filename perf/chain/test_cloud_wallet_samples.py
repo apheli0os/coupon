@@ -121,6 +121,8 @@ class CloudWalletSamplesTest(unittest.TestCase):
             arms = ("catchup2p", "wide2p") if suite in clock.SERVLET else ("prime2p", "catchup2p")
             if suite in clock.LANES:
                 arms = ("catchup2p", "lanes2p")
+            if suite in clock.REUSE:
+                arms = ("catchup2p", "reuse2p")
             if suite in clock.LADDERS:
                 arms = ("catchup2p",)
             for arm in arms:

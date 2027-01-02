@@ -54,6 +54,8 @@ KAFKA_ARMS = {
     'component-wallet-servlet-reverse': ('wide2p', 'catchup2p'),
     'component-wallet-lanes': ('catchup2p', 'lanes2p'),
     'component-wallet-lanes-reverse': ('lanes2p', 'catchup2p'),
+    'component-wallet-reuse': ('catchup2p', 'reuse2p'),
+    'component-wallet-reuse-reverse': ('reuse2p', 'catchup2p'),
     **dict.fromkeys(commit_clock.LADDERS, ('catchup2p',)),
     'component-wallet-grace': ('kafka2p', 'grace2p'),
     'component-wallet-grace-reverse': ('grace2p', 'kafka2p'),
@@ -63,7 +65,8 @@ KAFKA_ARMS = {
     'component-wallet-listen-reverse': ('listen2p', 'kafka2p'),
     'component-wallet-restart': ('kafka2p',),
 }
-BOUNDED_ARMS = ('catchup2p', 'wide2p', 'lanes2p')
+BOUNDED_ARMS = ('catchup2p', 'wide2p', 'lanes2p', 'reuse2p')
+KEEP_ALIVE_LIMITS = {'catchup2p': 100, 'reuse2p': 10000}
 PRIME_ARMS = ('prime2p', *BOUNDED_ARMS)
 INTAKE_ARMS = ('intake2p', 'pool2p', *PRIME_ARMS)
 WAIT_ARMS = ('kafka2p', 'listen2p', 'grace2p', 'refresh2p')
@@ -122,7 +125,7 @@ def wallet_plan(steady, ceiling, arm=None):
         if suite in commit_clock.SUITES:
             startup = (('warmup', 10, 30), ('ready', 100, 15))
             target = (('probe', 4000, 30), ('steady', 4000, 60))
-            if suite not in commit_clock.TARGET or commit_clock.LADDERS.get(suite) == 'ramp':
+            if suite not in commit_clock.TARGET or suite in commit_clock.REUSE or commit_clock.LADDERS.get(suite) == 'ramp':
                 return (*startup, *REDIS_SCALE_PLAN[1:5], *target, *REDIS_SCALE_PLAN[6:])
             if suite in commit_clock.PRIMED or (suite in commit_clock.PRIME and arm == 'prime2p'):
                 extension = REDIS_SCALE_PLAN[6:] if suite in commit_clock.LADDERS else ()
@@ -714,6 +717,14 @@ def verify_wallet_lanes(row, arm):
         require(observed > 0, 'Second admission lane unused')
 
 
+def verify_keep_alive(data, arm):
+    expected = KEEP_ALIVE_LIMITS[arm]
+    port = 24181 if data['second_stack'] else 23181
+    require(data['issuer_keep_alive_requests'] == expected
+            and data['keep_alive_probe'] == dict(available=True, requests=expected, port=port),
+            'Unverified Tomcat connection reuse limit')
+
+
 def verify_final_write(row, flush):
     require(isinstance(flush, dict)
             and all(type(flush.get(k)) is int for k in ('missing', 'outstanding', 'before_us', 'after_us'))
@@ -728,11 +739,13 @@ def verify_catchup(row, arm):
     observed = writes.get('catchup')
     boundary = writes.get('boundary')
     if isinstance(boundary, dict) and 'final_flush' in boundary:
-        require(os.getenv('SUITE') == 'component-wallet-ramp' and arm == 'catchup2p'
+        require(((os.getenv('SUITE') == 'component-wallet-ramp' and arm == 'catchup2p')
+                 or (os.getenv('SUITE') in commit_clock.REUSE and arm in KEEP_ALIVE_LIMITS))
                 and row['rate'] in (2000, 3000) and row['seconds'] == 30 and 'exploration' not in writes,
                 'Unexpected ramp write turn')
         verify_final_write(row, boundary['final_flush'])
-    extension = os.environ.get('SUITE') in commit_clock.LADDERS and row['rate'] in (6000, 8000, 10000)
+    extension = (os.environ.get('SUITE') in (*commit_clock.LADDERS, *commit_clock.REUSE)
+                 and row['rate'] in (6000, 8000, 10000))
     if row['rate'] != 4000 and not extension:
         require(observed is None, 'Unexpected client catchup pacing')
         return
@@ -844,6 +857,8 @@ class WalletTrial(issuer.ThreadExperiment):
                          issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
                          issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
                          reconcile_initial_ms=3600000, receipt_clock='pending_only' if arm in INTAKE_ARMS else 'client_delivered')
+        if os.environ.get('SUITE') in commit_clock.REUSE:
+            self.data['issuer_keep_alive_requests'] = KEEP_ALIVE_LIMITS[arm]
         if self.ceiling or self.redis_scale:
             self.data['client_mode'] = 'shared'
         if self.auth:
@@ -940,6 +955,8 @@ class WalletTrial(issuer.ThreadExperiment):
                 env['WALLET_CATCHUP'] = 'bounded'
             if os.environ['SUITE'] in commit_clock.LADDERS:
                 env['WALLET_LADDER'] = commit_clock.LADDERS[os.environ['SUITE']]
+            if os.environ['SUITE'] in commit_clock.REUSE:
+                env.update(WALLET_LADDER='paired-ramp', SUITE=os.environ['SUITE'])
         if self.redis_scale:
             env.update(WALLET_REDIS_SCALE='true', GITHUB_EVENT_NAME=os.environ['GITHUB_EVENT_NAME'])
             if os.environ['SUITE'] in SCHEDULE_ARMS:
@@ -1162,6 +1179,9 @@ class WalletTrial(issuer.ThreadExperiment):
                                  "AND table_name='coupon_template' AND column_name='direct_wallet'") == '1',
                     'Existing templates or direct trial default changed')
         self.launch()
+        if os.environ.get('SUITE') in commit_clock.REUSE:
+            self.data['keep_alive_probe'] = issuer.observe_keep_alive(self.apps['coupon'])
+            verify_keep_alive(self.data, self.data['arm'])
         if os.environ.get('SUITE') in commit_clock.LISTEN:
             raw = lab.execute(['ss', '-H', '-lnt', 'sport = :' + str(lab.PORTS['coupon'])])
             self.data['listen_backlog'] = check_listener(raw, self.data['arm'])
@@ -1248,6 +1268,8 @@ def summary(row):
 
 
 def verify_arm(data, arm):
+    if os.environ.get('SUITE') in commit_clock.REUSE:
+        verify_keep_alive(data, arm)
     if os.environ.get('SUITE') in commit_clock.LISTEN:
         require(data['listen_backlog'] == LISTEN_LIMITS[arm], 'Listener observation does not match the arm')
     steady = arm == 'ceiling'
@@ -1340,6 +1362,8 @@ def verify_arm(data, arm):
             verify_grace(row, arm)
         if os.environ.get('SUITE') in commit_clock.SERVLET:
             verify_servlet_budget(row, arm)
+        if os.environ.get('SUITE') in commit_clock.REUSE:
+            verify_servlet_budget(row, arm)
         if os.environ.get('SUITE') in commit_clock.LANES:
             verify_wallet_lanes(row, arm)
         if os.environ.get('SUITE') in commit_clock.PRIMED:
@@ -1409,8 +1433,10 @@ def compare(arms):
             for a in arms}
         if any(arm in INTAKE_ARMS for arm in order):
             report['rate_clocks'] = {a['arm']: a['receipt_clock'] for a in arms}
-            if suite in commit_clock.TARGET:
+            if suite in commit_clock.TARGET and suite not in commit_clock.REUSE:
                 report['target_qualified'] = {a['arm']: a['passed'] for a in arms}
+            elif suite in commit_clock.REUSE:
+                report['connection_limits'] = {a['arm']: a['keep_alive_probe']['requests'] for a in arms}
             else:
                 report['passed'] = None
     return report
@@ -1429,7 +1455,10 @@ def main(action):
                 require(report['observation_complete'], 'Exploration did not reach the end of its window')
             else:
                 print('Highest qualified inputs', json.dumps(report['highest_qualified_rate']), flush=True)
-                if os.environ['SUITE'] in commit_clock.TARGET:
+                if os.environ['SUITE'] in commit_clock.REUSE:
+                    print('Measured requests per connection limit', json.dumps(report['connection_limits']), flush=True)
+                    require(report['passed'], 'One or both connection ladders stopped at an unqualified cohort')
+                elif os.environ['SUITE'] in commit_clock.TARGET:
                     print('Fixed 4000/s probe and steady', json.dumps(report['target_qualified']), flush=True)
                     require(report['passed'], 'Both arms must qualify for the 30 s and 60 s target windows')
                 require(all(report['highest_qualified_rate'].values()), 'No qualifying capacity sample for one or more arms')

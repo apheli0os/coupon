@@ -1273,7 +1273,7 @@ test('WALLET_CATCHUP=bounded is restricted to primed intake runs and enables bou
   await assert.rejects(recovery(['submit', '807000001', '42'], { ...catchupEnv, WALLET_RESTART: 'true' }), /invalid_recovery_stack/);
 });
 
-test('WALLET_LADDER bounded and ramp extend catchup2p through 6k, 8k and 10k while rejecting mixed scopes and preserving legacy paths', async () => {
+test('WALLET_LADDER bounded, ramp and paired-ramp enforce stack, suite and catchup scopes while preserving legacy paths', async () => {
   const { recovery } = require('./cloud-direct-wallet.cjs');
   const catchupBase = {
     GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
@@ -1283,25 +1283,53 @@ test('WALLET_LADDER bounded and ramp extend catchup2p through 6k, 8k and 10k whi
     WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000', WALLET_INTAKE_ONLY: 'true',
     WALLET_ARM: 'redis', WALLET_HTTP_TRACE: 'true', WALLET_PRIME: '1000', WALLET_CATCHUP: 'bounded',
   };
-  const plans = {
-    bounded: [[10, 30], [100, 15], [1000, 30], [4000, 30], [4000, 60], [6000, 30], [8000, 30], [10000, 15]],
-    ramp: [[10, 30], [100, 15], [600, 30], [1000, 30], [2000, 30], [3000, 30], [4000, 30], [4000, 60],
-      [6000, 30], [8000, 30], [10000, 15]],
-  };
+  const rampSteps = [[10, 30], [100, 15], [600, 30], [1000, 30], [2000, 30], [3000, 30], [4000, 30], [4000, 60],
+    [6000, 30], [8000, 30], [10000, 15]];
+  const modes = [
+    { mode: 'bounded', steps: [[10, 30], [100, 15], [1000, 30], [4000, 30], [4000, 60], [6000, 30], [8000, 30], [10000, 15]],
+      extra: {}, listener: 23181 },
+    { mode: 'ramp', steps: rampSteps, extra: {}, listener: 23181 },
+    { mode: 'paired-ramp', steps: rampSteps, extra: { SUITE: 'component-wallet-reuse' }, listener: 23181 },
+    { mode: 'paired-ramp', steps: rampSteps,
+      extra: { SUITE: 'component-wallet-reuse-reverse', CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' },
+      listener: 24181 },
+  ];
   const at = (index, rate, seconds) => `${800000000 + index * 300000} ${rate} ${seconds}`;
 
-  for (const [mode, steps] of Object.entries(plans)) {
-    const ladderEnv = { ...catchupBase, WALLET_LADDER: mode };
-    scope(ladderEnv, 23181);
-    assert.throws(() => scope({ ...ladderEnv, CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' }, 24181),
-      /invalid_wallet_scope/);
+  for (const { mode, steps, extra, listener } of modes) {
+    const isRamp = mode === 'ramp' || mode === 'paired-ramp';
+    const otherListener = listener === 23181 ? 24181 : 23181;
+    const ladderEnv = { ...catchupBase, ...extra, WALLET_LADDER: mode };
+    scope(ladderEnv, listener);
+    if (mode !== 'paired-ramp') {
+      assert.throws(() => scope({ ...ladderEnv, SUITE: 'component-wallet-reuse',
+        CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' }, 24181), /invalid_wallet_scope/);
+    } else {
+      for (const [patch, portArg] of [
+        [{ CHECKOUT_GATEWAY_PORT: listener === 23181 ? '24180' : '23180' }, listener],
+        [{ CHECKOUT_SECOND_STACK: listener === 23181 ? 'true' : 'false' }, listener],
+        [{ CHECKOUT_SECOND_STACK: 'yes' }, listener],
+        [{ CHECKOUT_SECOND_STACK: undefined }, listener],
+        [{ SUITE: undefined }, listener],
+        [{ SUITE: '' }, listener],
+        [{ SUITE: 'component-wallet-ladder' }, listener],
+        [{}, otherListener],
+      ]) {
+        assert.throws(() => scope({ ...ladderEnv, ...patch }, portArg), /invalid_wallet_scope/);
+      }
+      for (const badSuite of [undefined, '', 'component-wallet-ladder']) {
+        assert.throws(() => cohort(at(8, 6000, 30).split(' '), { ...ladderEnv, SUITE: badSuite }), /invalid_wallet_scope/);
+        await assert.rejects(runRedisScaleSession([at(0, 10, 30)], noWait, { ...ladderEnv, SUITE: badSuite },
+          async () => ({ writes: {}, failures: {} })), /invalid_redis_scale_session/);
+      }
+    }
 
     const plan = steps.map(([rate, seconds], index) => at(index, rate, seconds));
     const observed = [];
     const published = [];
     let templateId = 100;
     const run = (args, arm, activeEnv) => measure(args, arm, activeEnv, {
-      port: 23181,
+      port: listener,
       setup: async (first, stock, seconds, only, unused, redis) => {
         assert.equal(only, true);
         assert.equal(unused, false);
@@ -1344,12 +1372,12 @@ test('WALLET_LADDER bounded and ramp extend catchup2p through 6k, 8k and 10k whi
     });
     await runRedisScaleSession(plan, row => published.push(row), ladderEnv, run, () => 0);
     assert.deepEqual(observed, steps.map(([rate, seconds], index) => {
-      const policy = rate >= 4000 ? 'bounded' : mode === 'ramp' && [2000, 3000].includes(rate) ? 'flush' : 'legacy';
+      const policy = rate >= 4000 ? 'bounded' : isRamp && [2000, 3000].includes(rate) ? 'flush' : 'legacy';
       return [800000000 + index * 300000, rate, seconds, rate, 1.5, false,
         rate >= 4000 ? 'observe' : 'off', policy === 'legacy' ? 16 : 17, policy];
     }));
-    assert.deepEqual(published.map(row => [row.writes.cohort, row.receipt_clock, row.http_trace.length]),
-      plan.map((_, index) => [index, 'pending_only', 1]));
+    assert.deepEqual(published.map(row => [row.writes.cohort, row.port, row.receipt_clock, row.http_trace.length]),
+      plan.map((_, index) => [index, listener, 'pending_only', 1]));
     assert.equal(new Set(published.map(row => row.template)).size, steps.length);
 
     const four = steps.findIndex(([rate]) => rate === 4000);
@@ -1357,7 +1385,7 @@ test('WALLET_LADDER bounded and ramp extend catchup2p through 6k, 8k and 10k whi
     for (const bad of [at(six, 6000, 15), at(six + 1, 8000, 60), at(six + 2, 10000, 30)]) {
       assert.throws(() => cohort(bad.split(' '), ladderEnv), /invalid_cohort/);
     }
-    for (const bad of [at(six, 8000, 30), at(steps.length, 10000, 15), at(2, mode === 'ramp' ? 1000 : 600, 30)]) {
+    for (const bad of [at(six, 8000, 30), at(steps.length, 10000, 15), at(2, isRamp ? 1000 : 600, 30)]) {
       assert.throws(() => cohort(bad.split(' '), ladderEnv), /invalid_redis_wallet_cohort/);
     }
     await assert.rejects(runRedisScaleSession([...plan, at(steps.length, 10000, 15)], noWait, ladderEnv,
@@ -1391,14 +1419,14 @@ test('WALLET_LADDER bounded and ramp extend catchup2p through 6k, 8k and 10k whi
       { GITHUB_EVENT_NAME: 'pull_request' },
     ]) {
       const invalid = { ...ladderEnv, ...patch };
-      assert.throws(() => scope(invalid, 23181), /invalid_wallet_scope/);
+      assert.throws(() => scope(invalid, listener), /invalid_wallet_scope/);
       assert.throws(() => cohort(at(six, 6000, 30).split(' '), invalid), /invalid_wallet_scope/);
       await assert.rejects(runRedisScaleSession([plan[0]], noWait, invalid, async () => ({ writes: {}, failures: {} })),
         /invalid_redis_scale_session/);
     }
-    assert.throws(() => scope({ ...ladderEnv, WALLET_BURST_RATE: '6000' }, 23181), /invalid_wallet_rate/);
-    assert.throws(() => scope({ ...ladderEnv, RUNNER_OS: 'Windows' }, 23181), /invalid_wallet_scope/);
-    assert.throws(() => scope(ladderEnv, 24181), /invalid_wallet_scope/);
+    assert.throws(() => scope({ ...ladderEnv, WALLET_BURST_RATE: '6000' }, listener), /invalid_wallet_rate/);
+    assert.throws(() => scope({ ...ladderEnv, RUNNER_OS: 'Windows' }, listener), /invalid_wallet_scope/);
+    assert.throws(() => scope(ladderEnv, otherListener), /invalid_wallet_scope/);
     await assert.rejects(recovery(['submit', '807000001', '42'], { ...ladderEnv, WALLET_RESTART: 'true' }), /invalid_recovery_stack/);
   }
 

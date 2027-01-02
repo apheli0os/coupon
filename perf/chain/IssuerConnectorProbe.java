@@ -30,10 +30,13 @@ public final class IssuerConnectorProbe {
     public static void main(String[] args) {
         String step = "scope";
         try {
+            String suite = System.getenv("SUITE");
+            boolean wallet = "workflow_dispatch".equals(System.getenv("GITHUB_EVENT_NAME"))
+                    && ("component-wallet-reuse".equals(suite) || "component-wallet-reuse-reverse".equals(suite));
             if (args.length != 0 || !"true".equals(System.getenv("GITHUB_ACTIONS"))
                     || !"Linux".equals(System.getenv("RUNNER_OS"))
                     || !"github-hosted".equals(System.getenv("RUNNER_ENVIRONMENT"))
-                    || !"striped-keepalive".equals(System.getenv("ISSUER_CONTROL"))) {
+                    || (!wallet && !"striped-keepalive".equals(System.getenv("ISSUER_CONTROL")))) {
                 throw new IllegalStateException();
             }
             int port = switch (System.getenv("CHECKOUT_SECOND_STACK")) {

@@ -17,7 +17,8 @@ CATCHUP = ('component-wallet-catchup', 'component-wallet-catchup-reverse')
 SERVLET = ('component-wallet-servlet', 'component-wallet-servlet-reverse')
 LADDERS = {'component-wallet-ladder': 'bounded', 'component-wallet-ramp': 'ramp'}
 LANES = ('component-wallet-lanes', 'component-wallet-lanes-reverse')
-PRIMED = (*CATCHUP, *SERVLET, *LADDERS, *LANES)
+REUSE = ('component-wallet-reuse', 'component-wallet-reuse-reverse')
+PRIMED = (*CATCHUP, *SERVLET, *LADDERS, *LANES, *REUSE)
 TARGET = ('component-wallet-target', 'component-wallet-target-reverse', *POOL, *PRIME, *PRIMED)
 SUITES = (*INTAKE, *LISTEN, *TARGET, *GRACE, *REFRESH)
 SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
@@ -98,7 +99,8 @@ class CommitClock:
         lab.check_host()
         require(os.environ.get('SUITE') in SUITES and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
                 and runner.redis_wallet and runner.data['arm'] in
-                ('intake2p', 'kafka2p', 'listen2p', 'pool2p', 'grace2p', 'prime2p', 'refresh2p', 'catchup2p', 'wide2p', 'lanes2p'),
+                ('intake2p', 'kafka2p', 'listen2p', 'pool2p', 'grace2p', 'prime2p', 'refresh2p',
+                 'catchup2p', 'wide2p', 'lanes2p', 'reuse2p'),
                 'Invalid wallet observation scope')
         self.pid = str(runner.apps['coupon'].pid)
         self.path = runner.directory / 'wallet-observation'
