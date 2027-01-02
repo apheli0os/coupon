@@ -254,4 +254,6 @@ RefundAckConverges == refundSent ~> refundSaved
 InvalidRefundBacksOff == (RefundReportable /\ ~OriginalBindingValid) ~> (lookup = "backoff")
 RefundConverges == ledger = "refundDue" ~> ledger = "refunded"
 DeliveryConverges == channel # "empty" ~> ledger # "empty"
+CachedActiveFlagPreservesDebitedConstraint ==
+    order = "debited" => (asyncV2 /\ channel = "charged" /\ captured = 1 /\ lockSnapshot = "idle")
 ====

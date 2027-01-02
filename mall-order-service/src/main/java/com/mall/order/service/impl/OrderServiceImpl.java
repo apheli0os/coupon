@@ -34,6 +34,7 @@ import com.mall.order.service.OrderCommitMetrics;
 import com.mall.order.service.OrderService;
 import com.mall.order.service.OrderShardRouting;
 import com.mall.order.service.SeckillOrderBatchFailure;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -83,6 +84,8 @@ public class OrderServiceImpl implements OrderService {
     private volatile boolean shardGrouped;
     private volatile boolean combinedPaymentRead;
     private volatile boolean guardedCouponBind;
+    private volatile boolean directCouponBind;
+    private volatile Counter directCouponBinds;
     private volatile LocalCouponBindBatcher couponBindBatcher;
 
     @Autowired(required = false)
@@ -92,6 +95,8 @@ public class OrderServiceImpl implements OrderService {
             shardGrouped = false;
             combinedPaymentRead = false;
             guardedCouponBind = false;
+            directCouponBind = false;
+            directCouponBinds = null;
             couponBindBatcher = null;
             return;
         }
@@ -100,8 +105,13 @@ public class OrderServiceImpl implements OrderService {
         combinedPaymentRead = OrderShardRouting.combinedPaymentReadEnabled(environment);
         MeterRegistry registry = registryProvider == null ? null : registryProvider.getIfAvailable();
         guardedCouponBind = !sharded && environment.getProperty("mall.order.coupon.guarded-bind", Boolean.class, false);
+        directCouponBind = !sharded && environment.getProperty("mall.order.coupon.direct-bind", Boolean.class, false);
         if (registry != null) {
             registry.gauge("mall.order.coupon.bind.guarded", this, service -> service.guardedCouponBind ? 1.0 : 0.0);
+            registry.gauge("mall.order.coupon.bind.direct.enabled", this, service -> service.directCouponBind ? 1.0 : 0.0);
+            directCouponBinds = registry.counter("mall.order.coupon.bind.direct");
+        } else {
+            directCouponBinds = null;
         }
         couponBindBatcher = new LocalCouponBindBatcher(this::tryBindCouponBatch, environment, registry);
     }
@@ -765,6 +775,23 @@ public class OrderServiceImpl implements OrderService {
             boolean priceMatches) {
         String orderId = initial.getOrderId();
         Long userCouponId = lock.getUserCouponId();
+        if (directCouponBind && priceMatches && initial.getTotalAmount() != null) {
+            int directUpdated = orderMapper.applyCouponDirectly(new SeckillOrderMapper.DirectCouponBind(
+                    orderId, userId, userCouponId, initial.getTotalAmount(), lock.getDiscountAmount(), lock.getPayAmount()));
+            if (directUpdated == 1) {
+                Counter directCounter = directCouponBinds;
+                if (directCounter != null) {
+                    directCounter.increment();
+                }
+                initial.setCouponId(userCouponId);
+                initial.setDiscountAmount(lock.getDiscountAmount());
+                initial.setPayAmount(lock.getPayAmount());
+                return new CouponBindResult(CouponBindOutcome.BOUND, initial, false);
+            }
+            if (directUpdated != 0) {
+                throw new IllegalStateException("Coupon binding must update one owned order");
+            }
+        }
         SeckillOrderMapper.LockedConfirmedOrder locked = orderMapper.lockConfirmedOrder(orderId, userId);
         if (locked == null || !orderId.equals(locked.orderId()) || !Long.valueOf(userId).equals(locked.userId())) {
             return CouponBindResult.rejected(CouponBindOutcome.NOT_FOUND, false);

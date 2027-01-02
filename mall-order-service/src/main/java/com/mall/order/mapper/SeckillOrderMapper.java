@@ -442,6 +442,9 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
 
     record BatchCouponBind(String orderId, long userId, long couponId, BigDecimal discountAmount, BigDecimal payAmount) { }
 
+    record DirectCouponBind(String orderId, long userId, long couponId, BigDecimal totalAmount,
+                            BigDecimal discountAmount, BigDecimal payAmount) { }
+
     String COUPON_ASSIGNMENT = "UPDATE seckill_order "
             + "SET coupon_id = #{couponId}, discount_amount = #{discountAmount}, pay_amount = #{payAmount} "
             + "WHERE order_id = #{orderId} AND user_id = #{userId} AND status = 0 AND coupon_id IS NULL "
@@ -450,6 +453,11 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     @Update(COUPON_ASSIGNMENT + " AND NOT EXISTS (SELECT 1 FROM local_channel_charge "
             + "WHERE user_id = #{userId} AND order_id = #{orderId})")
     int applyCouponIfUncharged(BatchCouponBind bind);
+
+    @Update(COUPON_ASSIGNMENT + " AND total_amount = #{totalAmount}"
+            + " AND NOT EXISTS (SELECT 1 FROM local_channel_charge "
+            + "WHERE user_id = #{userId} AND order_id = #{orderId})")
+    int applyCouponDirectly(DirectCouponBind bind);
 
     @Update(COUPON_ASSIGNMENT)
     int applyCoupon(

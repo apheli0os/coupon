@@ -117,6 +117,12 @@ Verify the fast-crypto gauges and direct verification counters on each clean sta
 
 Verify the offset-skip and fence-lane-skip gauges and counters on each clean stage. Compare three-broker Kafka CPU, application CPU per confirmed payment, checkout P99, payment P99 and full accounting conservation across matched clean tiers. Remove the overrides to restore default behavior.
 
+## Pooled internal HTTP and direct order bind/capture checks
+
+`component-event-order-fast` and its `-reverse` variant keep both the fast-crypto and Kafka polling reductions enabled on both arms and isolate three order-service hot-path optimizations: `mall.internal.http.pooled-client=true` (Java 17 `java.net.http.HttpClient` HTTP/1.1 persistent connection pool behind `FeignBlockingLoadBalancerClient`), `mall.order.coupon.direct-bind=true` (single-statement atomic guarded `UPDATE` with `total_amount` and `NOT EXISTS (local_channel_charge)` check, falling back to full locked classification on miss), and `mall.order.payment.cache-active-flag-check=true` (verify the single-database status-3 generated `active_flag` constraint once after startup before skipping repeated reads).
+
+Verify the pooled client, direct bind and cached active-flag gauges and counters on each clean stage. Compare `apply-coupon` latency, `mall_internal_http:lockCoupon` latency, `seckill_order` SQL counts, per-service CPU, checkout/payment P99 and full accounting conservation across matched clean tiers. Remove the overrides to restore default behavior.
+
 ## Merchant posting fetch
 
 `component-event-merchant` and `component-event-merchant-reverse` vary only `mall.order.payment.merchant-fetch-wait-ms` between 0 and 64 in opposite orders. Zero inherits the original consumer settings. A positive override through 100 ms requires merged polls and a merchant batch limit above one. It requests at least 4 KiB per broker fetch until the broker wait expires. Scheduling and processing can add further delay. The bound applies to fetching, not the time to post.

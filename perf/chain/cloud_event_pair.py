@@ -15,9 +15,9 @@ from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
     ACK_PAIR, ASSIST_PAIRS, BROKER_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, CRYPTO_PAIRS,
     DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS, HEADER_PAIRS,
-    HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, KAFKA_POLL_PAIRS, MERCHANT_PAIRS, ORDER_FETCH,
-    ORDER_OFFSET, ORDER_PAIRS, ORDER_CODEC, ORDER_WIDTH, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
-    WalletCapacityCheckout, require_mode, stage_stop_reasons,
+    HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, KAFKA_POLL_PAIRS, MERCHANT_PAIRS, ORDER_FAST_PAIRS,
+    ORDER_FETCH, ORDER_OFFSET, ORDER_PAIRS, ORDER_CODEC, ORDER_WIDTH, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS,
+    WALLET_FETCH, WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
 
@@ -65,6 +65,8 @@ PROFILES = {
     CRYPTO_PAIRS[1]: ('crypto', 'baseline'),
     KAFKA_POLL_PAIRS[0]: ('baseline', 'kafkapoll'),
     KAFKA_POLL_PAIRS[1]: ('kafkapoll', 'baseline'),
+    ORDER_FAST_PAIRS[0]: ('baseline', 'orderfast'),
+    ORDER_FAST_PAIRS[1]: ('orderfast', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -263,8 +265,12 @@ def validate_arms(control, trial):
     if suite in PAYMENT_PAIRS:
         for arm in (control, trial):
             percent = 100 if suite in ASSIST_PAIRS or arm['batch_profile'] == 'guarded' else 0
-            expected_coupon = (coupon_fetch_flags(arm['batch_profile'] == 'kafkapoll', wallet=True)
-                               if suite in KAFKA_POLL_PAIRS else coupon_fetch_flags(True))
+            if suite in KAFKA_POLL_PAIRS:
+                expected_coupon = coupon_fetch_flags(arm['batch_profile'] == 'kafkapoll', wallet=True)
+            elif suite in ORDER_FAST_PAIRS:
+                expected_coupon = coupon_fetch_flags(True, wallet=True)
+            else:
+                expected_coupon = coupon_fetch_flags(True)
             require(arm.get('guarded_capture_percent') == percent and arm.get('coupon_flags') == expected_coupon,
                     'Changed debit or coupon settings')
             if suite in ASSIST_PAIRS:
@@ -300,6 +306,12 @@ def validate_arms(control, trial):
                 and control.get('kafka_poll_opt') is False and trial.get('kafka_poll_opt') is True
                 and control.get('compatibility_workers') == 8 and trial.get('compatibility_workers') == 1,
                 'Unexpected Kafka poll reduction settings')
+    if suite in ORDER_FAST_PAIRS:
+        require(control.get('fast_crypto') is True and trial.get('fast_crypto') is True
+                and control.get('kafka_poll_opt') is True and trial.get('kafka_poll_opt') is True
+                and control.get('compatibility_workers') == 1 and trial.get('compatibility_workers') == 1
+                and control.get('order_fast_opt') is False and trial.get('order_fast_opt') is True,
+                'Unexpected order fast path settings')
     if suite in MERCHANT_PAIRS:
         for arm, wait in ((control, 0), (trial, 64)):
             require(arm.get('merchant_wait_ms') == wait and arm.get('merge_merchant_poll') is True
@@ -472,6 +484,23 @@ def verify_kafka_poll(row, enabled):
         require(all(delta[k] == 0 for k in keys), 'Unexpected Kafka poll reduction coverage')
 
 
+def verify_order_fast(row, enabled):
+    planned = row['planned']
+    delta = row['delta']
+    keys = ('direct_coupon_binds', 'active_flag_skipped')
+    if not (planned > 0 and all(type(delta.get(k)) is int and delta[k] >= 0 for k in keys)):
+        require(False, 'Unexpected order fast path coverage')
+    if enabled:
+        pooled = delta.get('pooled_http_requests')
+        require(type(pooled) is int and pooled >= planned
+                and delta['direct_coupon_binds'] >= planned
+                and delta['active_flag_skipped'] + 1 >= planned,
+                'Unexpected order fast path coverage')
+    else:
+        require(all(delta[k] == 0 for k in keys) and delta.get('pooled_http_requests', 0) == 0,
+                'Unexpected order fast path coverage')
+
+
 def merchant_cost(row, complete=False):
     delta, timers = row['delta'], row['timers']['order']
     polls, merged, records = (delta[k] for k in ('poll_calls', 'poll_merged', 'poll_records'))
@@ -531,6 +560,10 @@ def paired_rates(control, trial):
             if data['experiment'] in KAFKA_POLL_PAIRS:
                 verify_fast_crypto(row, True)
                 verify_kafka_poll(row, data['kafka_poll_opt'])
+            if data['experiment'] in ORDER_FAST_PAIRS:
+                verify_fast_crypto(row, True)
+                verify_kafka_poll(row, True)
+                verify_order_fast(row, data['order_fast_opt'])
             if data['experiment'] in ASSIST_PAIRS:
                 require(row.get('live_capture') == live_capture(row, data['assist_enabled']), 'Invalid live capture evidence')
             if data['experiment'] in INDEX_PAIRS:
@@ -647,6 +680,11 @@ class EventTrial(WalletCapacityCheckout):
             self.data.update(fast_crypto=True, kafka_poll_opt=enabled,
                              compatibility_workers=1 if enabled else 8,
                              coupon_flags=coupon_fetch_flags(enabled, wallet=True))
+        if suite in ORDER_FAST_PAIRS:
+            self.data.update(fast_crypto=True, kafka_poll_opt=True,
+                             order_fast_opt=profile == 'orderfast',
+                             compatibility_workers=1,
+                             coupon_flags=coupon_fetch_flags(True, wallet=True))
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -691,7 +729,7 @@ class EventTrial(WalletCapacityCheckout):
         options = super().service_options(service, name, port)
         if self.experiment in ORDER_CODEC and service == 'seckill':
             options.append('--spring.kafka.producer.properties[compression.type]=' + self.data['order_codec'])
-        if self.experiment in KAFKA_POLL_PAIRS and service == 'seckill':
+        if self.experiment in (*KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS) and service == 'seckill':
             enabled = self.data['kafka_poll_opt']
             options.append('--mall.seckill.kafka-durable.skip-caught-up-lane-sync=' + str(enabled).lower())
             if enabled:
@@ -700,10 +738,17 @@ class EventTrial(WalletCapacityCheckout):
             options.extend(self.data['background_order_flags'])
             if self.experiment in MERCHANT_PAIRS:
                 options.append('--mall.order.payment.merchant-fetch-wait-ms=' + str(self.data['merchant_wait_ms']))
-            if self.experiment in (*COMPAT_PAIRS, *KAFKA_POLL_PAIRS):
+            if self.experiment in (*COMPAT_PAIRS, *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS):
                 options.append('--mall.order.kafka.compatibility-workers=' + str(self.data['compatibility_workers']))
-            if self.experiment in KAFKA_POLL_PAIRS and self.data['kafka_poll_opt']:
+            if self.experiment in (*KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS) and self.data['kafka_poll_opt']:
                 options.append('--mall.order.kafka.dlq-concurrency=1')
+            if self.experiment in ORDER_FAST_PAIRS:
+                fast_flag = str(self.data['order_fast_opt']).lower()
+                options.extend([
+                    '--mall.internal.http.pooled-client=' + fast_flag,
+                    '--mall.order.coupon.direct-bind=' + fast_flag,
+                    '--mall.order.payment.cache-active-flag-check=' + fast_flag,
+                ])
             if self.experiment in ASSIST_PAIRS:
                 options.extend(capture_options(self.data['assist_enabled']))
             if self.experiment in ORDER_PAIRS:
@@ -718,9 +763,9 @@ class EventTrial(WalletCapacityCheckout):
             options.append('--mall.gateway.payment-priority.hold-recovery=' + str(self.data['hold_recovery']).lower())
         if self.experiment in HEADER_PAIRS and service == 'gateway':
             options.append('--mall.gateway.combine-trace-headers=' + str(self.data['combine_trace']).lower())
-        if self.experiment in KAFKA_POLL_PAIRS and service == 'gateway':
+        if self.experiment in (*KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS) and service == 'gateway':
             options.append('--mall.gateway.adaptive.kafka.skip-caught-up-offsets=' + str(self.data['kafka_poll_opt']).lower())
-        if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS) and service in ('gateway', 'order', 'coupon', 'seckill'):
+        if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS) and service in ('gateway', 'order', 'coupon', 'seckill'):
             options.append('--mall.checkout.fast-crypto=' + str(self.data['fast_crypto']).lower())
         if self.experiment in OBSERVED_PAIRS:
             if service == 'order':
@@ -762,7 +807,7 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_coupon_counters(self, payload):
         readings = super().observed_coupon_counters(payload)
-        if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS):
+        if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS):
             require(lab.value(payload, 'mall_checkout_quote_context_fast_crypto') == int(self.data['fast_crypto']),
                     'Unexpected coupon fast crypto setting')
             readings['compact_verified'] = counter(payload, 'mall_checkout_quote_context_compact', 'action="verified"')
@@ -775,11 +820,25 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_order_counters(self, payload):
         values = super().observed_order_counters(payload)
-        if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS):
+        if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS):
             require(lab.value(payload, 'mall_checkout_quote_context_fast_crypto') == int(self.data['fast_crypto'])
                     and lab.value(payload, 'mall_submit_fast_crypto_enabled') == int(self.data['fast_crypto']),
                     'Unexpected order fast crypto setting')
             values['compact_issued'] = counter(payload, 'mall_checkout_quote_context_compact', 'action="issued"')
+        if self.experiment in ORDER_FAST_PAIRS:
+            enabled = self.data['order_fast_opt']
+            require(lab.value(payload, 'mall_order_coupon_bind_direct_enabled') == int(enabled)
+                    and lab.value(payload, 'mall_order_payment_cache_active_flag_check') == int(enabled),
+                    'Unexpected order fast path gauge')
+            values['direct_coupon_binds'] = counter(payload, 'mall_order_coupon_bind_direct')
+            values['active_flag_skipped'] = counter(payload, 'mall_order_payment_active_flag_check_skipped')
+            if enabled:
+                require(lab.value(payload, 'mall_internal_http_pooled_client_enabled') == 1,
+                        'Missing pooled Feign client gauge')
+                values['pooled_http_requests'] = counter(payload, 'mall_internal_http_pooled_client_requests')
+            else:
+                require(lab.value(payload, 'mall_internal_http_pooled_client_enabled') is None,
+                        'Unexpected pooled Feign client in control arm')
         if self.experiment in MERCHANT_PAIRS:
             wait = self.data['merchant_wait_ms']
             require(lab.value(payload, 'mall_order_payment_merchant_fetch_wait_ms') == wait
@@ -813,11 +872,11 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_gateway_counters(self, payload):
         values = super().observed_gateway_counters(payload)
-        if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS):
+        if self.experiment in (*CRYPTO_PAIRS, *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS):
             require(lab.value(payload, 'mall_gateway_fast_crypto_enabled') == int(self.data['fast_crypto']),
                     'Unexpected gateway fast crypto setting')
             values['direct_verified'] = counter(payload, 'mall_gateway_identity_direct_verified')
-        if self.experiment in KAFKA_POLL_PAIRS:
+        if self.experiment in (*KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS):
             require(lab.value(payload, 'mall_gateway_delivery_skip_caught_up_offsets') == int(self.data['kafka_poll_opt']),
                     'Unexpected gateway offset skip setting')
             values['gateway_offsets_skipped'] = counter(payload, 'mall_gateway_delivery_offsets_skipped')
@@ -850,7 +909,7 @@ class EventTrial(WalletCapacityCheckout):
         counts.update(cloud_paths.sales_counters(sales, self.arm == 'batch'))
         counts.update(sales_entry_batches=counter(sales, 'mall_seckill_sales_entry_batches'),
                       sales_entry_messages=counter(sales, 'mall_seckill_sales_entry_messages'))
-        if self.experiment in KAFKA_POLL_PAIRS:
+        if self.experiment in (*KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS):
             require(lab.value(sales, 'mall_seckill_kafka_durable_skip_caught_up_lane_sync') == int(self.data['kafka_poll_opt']),
                     'Unexpected seckill fence lane skip setting')
             counts['fence_lane_syncs_skipped'] = counter(sales, 'mall_seckill_kafka_durable_fence_lane_syncs_skipped')

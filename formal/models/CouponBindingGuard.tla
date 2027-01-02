@@ -64,5 +64,7 @@ NeverReleaseForeignReply == ~KnownIdentity => compensation = "none"
 NoUnlockBeforeFinalDecision == compensation # "none" => ~CanBind /\ bound # "same"
 PreserveSameCoupon == bound = "same" => locked
 NoSyntheticReceipt == response = "unverifiedReplay" => result \in {"waiting", "unknown"}
+DirectBindMatchesGuardedDecision ==
+  (result = "applied") => (response = "valid" /\ bound = "same" /\ locked)
 FinishRequest == <> (result # "waiting" /\ compensation # "queued")
 ====

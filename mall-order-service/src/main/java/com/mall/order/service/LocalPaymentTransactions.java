@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Service
 @Transactional(propagation = Propagation.REQUIRES_NEW)
@@ -56,6 +57,8 @@ public class LocalPaymentTransactions {
     private final boolean shardGrouped;
     private final boolean combinedPaymentRead;
     private final boolean combinedCapture;
+    private final boolean cacheActiveFlagCheck;
+    private final AtomicBoolean activeFlagVerified = new AtomicBoolean();
     private final int guardedBatchLimit;
     private final int merchantBatchLimit;
     private final boolean bulkPosting;
@@ -64,6 +67,7 @@ public class LocalPaymentTransactions {
     private final Counter largeBatches;
     private final Counter largeRows;
     private final Counter combinedCaptureHits;
+    private final Counter activeFlagSkipped;
     private MerchantPostingObserver observer;
 
     @Autowired(required = false)
@@ -92,8 +96,11 @@ public class LocalPaymentTransactions {
         combinedPaymentRead = OrderShardRouting.combinedPaymentReadEnabled(environment);
         combinedCapture = shardGrouped
                 && environment.getProperty("mall.order.payment.combined-capture", Boolean.class, false);
+        cacheActiveFlagCheck = singleDatabase
+                && environment.getProperty("mall.order.payment.cache-active-flag-check", Boolean.class, false);
         registry.gauge("mall.order.payment.combined_payment_read", this, service -> service.combinedPaymentRead ? 1.0 : 0.0);
         registry.gauge("mall.order.payment.combined_capture", this, service -> service.combinedCapture ? 1.0 : 0.0);
+        registry.gauge("mall.order.payment.cache_active_flag_check", this, service -> service.cacheActiveFlagCheck ? 1.0 : 0.0);
         registry.gauge("mall.order.payment.merchant.bulk.enabled", this, service -> service.bulkPosting ? 1.0 : 0.0);
         registry.gauge("mall.order.payment.shard_grouped", this, service -> service.sharded && service.shardGrouped ? 1.0 : 0.0);
         bulkBatches = registry.counter("mall.order.payment.merchant.bulk.batches");
@@ -101,6 +108,7 @@ public class LocalPaymentTransactions {
         largeBatches = registry.counter("mall.order.payment.merchant.large.batches");
         largeRows = registry.counter("mall.order.payment.merchant.large.rows");
         combinedCaptureHits = registerCombinedCaptureHits(registry);
+        activeFlagSkipped = registry.counter("mall.order.payment.active_flag_check_skipped");
     }
 
     public static int configuredMerchantBatchLimit(Environment environment) {
@@ -263,8 +271,15 @@ public class LocalPaymentTransactions {
         if (orders.markCaptured(orderId, userId) != 1) {
             throw new BizException(ResultCode.ORDER_STATUS_INVALID);
         }
+        if (cacheActiveFlagCheck && activeFlagVerified.get()) {
+            activeFlagSkipped.increment();
+            return;
+        }
         if (!Integer.valueOf(1).equals(orders.capturedActiveFlag(orderId, userId))) {
             throw new IllegalStateException("Captured order requires the active order constraint for status 3");
+        }
+        if (cacheActiveFlagCheck) {
+            activeFlagVerified.set(true);
         }
     }
 

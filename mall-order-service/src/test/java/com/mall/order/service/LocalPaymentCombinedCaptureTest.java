@@ -270,4 +270,27 @@ class LocalPaymentCombinedCaptureTest {
     private static LockedPaymentOrder payable(BigDecimal payAmount) {
         return new LockedPaymentOrder(ID, USER, 0, TOTAL, payAmount, null, true);
     }
+
+    @Test
+    void cachedActiveFlagCheckNeverCachesMissingActiveFlagConstraint() {
+        var registry = new SimpleMeterRegistry();
+        var tx = new LocalPaymentTransactions(orders, payments,
+                new MockEnvironment()
+                        .withProperty("mall.order.payment.combined-capture", "true")
+                        .withProperty("mall.order.payment.cache-active-flag-check", "true"),
+                registry);
+        when(orders.lockConfirmedOrder(ID, USER))
+                .thenReturn(new SeckillOrderMapper.LockedConfirmedOrder(ID, USER, 0, TOTAL, DISCOUNTED, null, true));
+        when(payments.captureIfAbsent(USER, ID, DISCOUNTED)).thenReturn(1);
+        when(orders.markCaptured(ID, USER)).thenReturn(1);
+        when(orders.capturedActiveFlag(ID, USER)).thenReturn(null);
+
+        assertThrows(IllegalStateException.class,
+                () -> tx.captureForDelivery(USER, ID, new com.mall.order.domain.dto.ConfirmedPayment(DISCOUNTED, null)));
+        assertThrows(IllegalStateException.class,
+                () -> tx.captureForDelivery(USER, ID, new com.mall.order.domain.dto.ConfirmedPayment(DISCOUNTED, null)));
+        verify(orders, times(2)).capturedActiveFlag(ID, USER);
+        assertEquals(0.0, registry.get("mall.order.payment.active_flag_check_skipped").counter().count());
+        registry.close();
+    }
 }
