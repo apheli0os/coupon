@@ -13,8 +13,8 @@ import cloud_profile
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
-    ACK_PAIR, ASSIST_PAIRS, BROKER_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS,
-    EVENT_PAIR, FETCH_PAIRS, HEADER_PAIRS,
+    ACK_PAIR, ASSIST_PAIRS, BROKER_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, CRYPTO_PAIRS,
+    DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS, HEADER_PAIRS,
     HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, MERCHANT_PAIRS, ORDER_FETCH, ORDER_OFFSET, ORDER_PAIRS,
     ORDER_CODEC, ORDER_WIDTH, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
@@ -61,6 +61,8 @@ PROFILES = {
     ORDER_CODEC[1]: ('uncompressed', 'baseline'),
     HEADER_PAIRS[0]: ('baseline', 'headers'),
     HEADER_PAIRS[1]: ('headers', 'baseline'),
+    CRYPTO_PAIRS[0]: ('baseline', 'crypto'),
+    CRYPTO_PAIRS[1]: ('crypto', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -286,6 +288,9 @@ def validate_arms(control, trial):
     if suite in HEADER_PAIRS:
         require(control.get('combine_trace') is False and trial.get('combine_trace') is True,
                 'Unexpected gateway header settings')
+    if suite in CRYPTO_PAIRS:
+        require(control.get('fast_crypto') is False and trial.get('fast_crypto') is True,
+                'Unexpected fast crypto settings')
     if suite in MERCHANT_PAIRS:
         for arm, wait in ((control, 0), (trial, 64)):
             require(arm.get('merchant_wait_ms') == wait and arm.get('merge_merchant_poll') is True
@@ -433,6 +438,19 @@ def verify_trace_rewrites(row, enabled):
             'Unexpected number of gateway requests sharing header rewrites')
 
 
+def verify_fast_crypto(row, enabled):
+    planned = row['planned']
+    delta = row['delta']
+    keys = ('direct_verified', 'compact_issued', 'compact_verified')
+    if not (planned > 0 and all(type(delta.get(k)) is int and delta[k] >= 0 for k in keys)):
+        require(False, 'Unexpected fast crypto verification coverage')
+    if enabled:
+        require(delta['direct_verified'] >= planned and delta['compact_issued'] >= planned
+                and delta['compact_verified'] * 2 >= planned, 'Unexpected fast crypto verification coverage')
+    else:
+        require(all(delta[k] == 0 for k in keys), 'Unexpected fast crypto verification coverage')
+
+
 def merchant_cost(row, complete=False):
     delta, timers = row['delta'], row['timers']['order']
     polls, merged, records = (delta[k] for k in ('poll_calls', 'poll_merged', 'poll_records'))
@@ -487,6 +505,8 @@ def paired_rates(control, trial):
                 require(row.get('merchant_cost') == merchant_cost(row, complete=True), 'Changed merchant evidence')
             if data['experiment'] in HEADER_PAIRS:
                 verify_trace_rewrites(row, data['combine_trace'])
+            if data['experiment'] in CRYPTO_PAIRS:
+                verify_fast_crypto(row, data['fast_crypto'])
             if data['experiment'] in ASSIST_PAIRS:
                 require(row.get('live_capture') == live_capture(row, data['assist_enabled']), 'Invalid live capture evidence')
             if data['experiment'] in INDEX_PAIRS:
@@ -596,6 +616,8 @@ class EventTrial(WalletCapacityCheckout):
             self.data['order_codec'] = 'none' if profile == 'uncompressed' else 'lz4'
         if suite in HEADER_PAIRS:
             self.data['combine_trace'] = profile == 'headers'
+        if suite in CRYPTO_PAIRS:
+            self.data['fast_crypto'] = profile == 'crypto'
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -660,6 +682,8 @@ class EventTrial(WalletCapacityCheckout):
             options.append('--mall.gateway.payment-priority.hold-recovery=' + str(self.data['hold_recovery']).lower())
         if self.experiment in HEADER_PAIRS and service == 'gateway':
             options.append('--mall.gateway.combine-trace-headers=' + str(self.data['combine_trace']).lower())
+        if self.experiment in CRYPTO_PAIRS and service in ('gateway', 'order', 'coupon', 'seckill'):
+            options.append('--mall.checkout.fast-crypto=' + str(self.data['fast_crypto']).lower())
         if self.experiment in OBSERVED_PAIRS:
             if service == 'order':
                 options.append('--mall.order.outbox-reuse-created-ack=' + str(self.data['reuse_created']).lower())
@@ -700,6 +724,10 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_coupon_counters(self, payload):
         readings = super().observed_coupon_counters(payload)
+        if self.experiment in CRYPTO_PAIRS:
+            require(lab.value(payload, 'mall_checkout_quote_context_fast_crypto') == int(self.data['fast_crypto']),
+                    'Unexpected coupon fast crypto setting')
+            readings['compact_verified'] = counter(payload, 'mall_checkout_quote_context_compact', 'action="verified"')
         if self.experiment in INDEX_PAIRS:
             for outcome in ('eviction_omitted', 'eviction_error', 'redis'):
                 readings['wallet_' + outcome] = counter(payload, 'mall_cache_events', 'cache="wallet"', f'outcome="{outcome}"')
@@ -709,6 +737,11 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_order_counters(self, payload):
         values = super().observed_order_counters(payload)
+        if self.experiment in CRYPTO_PAIRS:
+            require(lab.value(payload, 'mall_checkout_quote_context_fast_crypto') == int(self.data['fast_crypto'])
+                    and lab.value(payload, 'mall_submit_fast_crypto_enabled') == int(self.data['fast_crypto']),
+                    'Unexpected order fast crypto setting')
+            values['compact_issued'] = counter(payload, 'mall_checkout_quote_context_compact', 'action="issued"')
         if self.experiment in MERCHANT_PAIRS:
             wait = self.data['merchant_wait_ms']
             require(lab.value(payload, 'mall_order_payment_merchant_fetch_wait_ms') == wait
@@ -742,6 +775,10 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_gateway_counters(self, payload):
         values = super().observed_gateway_counters(payload)
+        if self.experiment in CRYPTO_PAIRS:
+            require(lab.value(payload, 'mall_gateway_fast_crypto_enabled') == int(self.data['fast_crypto']),
+                    'Unexpected gateway fast crypto setting')
+            values['direct_verified'] = counter(payload, 'mall_gateway_identity_direct_verified')
         if self.experiment in HEADER_PAIRS:
             require(lab.value(payload, 'mall_gateway_trace_combined_enabled') == int(self.data['combine_trace']),
                     'Unexpected gateway trace header behavior')

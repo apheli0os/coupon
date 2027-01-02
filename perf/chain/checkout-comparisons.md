@@ -105,6 +105,12 @@ After draining, the runner checks the first batch header of each populated durab
 
 Verify the enabled gauge and deferred request count on each clean stage. The counter includes setup calls. Compare gateway CPU per confirmed charge and checkout latency. A deferred request may still be denied. Restore the original behavior by removing the override.
 
+## Direct checkout token and auth verification
+
+`component-event-crypto` and its `-reverse` variant compare the default JJWT and reflection paths with `mall.checkout.fast-crypto=true` on the gateway, order and coupon services. Direct HMAC-SHA256 compact quote contexts replace JJWT for short-lived quote proofs while retaining JWT fallback for rolling compatibility. The gateway verifies standard HMAC JWTs directly with thread-local MAC and SHA-256 instances and avoids decoding clean path segments without percent escapes. Duplicate submit checks cache resolved providers and method signatures while generating identical Redis keys.
+
+Verify the fast-crypto gauges and direct verification counters on each clean stage. Compare per-service CPU, total CPU per confirmed payment, checkout P99, payment P99 and reconciliation across matched clean tiers. Remove the override to restore default behavior.
+
 ## Merchant posting fetch
 
 `component-event-merchant` and `component-event-merchant-reverse` vary only `mall.order.payment.merchant-fetch-wait-ms` between 0 and 64 in opposite orders. Zero inherits the original consumer settings. A positive override through 100 ms requires merged polls and a merchant batch limit above one. It requests at least 4 KiB per broker fetch until the broker wait expires. Scheduling and processing can add further delay. The bound applies to fetching, not the time to post.

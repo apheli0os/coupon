@@ -321,4 +321,34 @@ class AuthGlobalFilterTest {
             }, exchange.getResponse().getStatusCode());
         }
     }
+
+    @Test
+    void fastCryptoInternalPathGuardBlocksEncodedMatrixAndRawInternalSegments() {
+        var redis = mock(ReactiveStringRedisTemplate.class);
+        when(redis.hasKey("auth:jwt:blacklist:ok-jti")).thenReturn(Mono.just(false));
+        var auth = new AuthGlobalFilter(SECRET, redis, UUID.randomUUID().toString(), true, true, System::currentTimeMillis);
+        String token = issueTokenWithJti(1001L, "ADMIN", "ok-jti");
+
+        for (String blocked : List.of("/api/orders/internal/by-activity", "/api/orders/INTERNAL/x",
+                "/api/orders/internal;v=1/x", "/api/orders/%69nternal/x", "/api/orders//internal/x")) {
+            var exchange = MockServerWebExchange.from(MockServerHttpRequest.get(blocked)
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).build());
+            AtomicReference<Boolean> called = new AtomicReference<>(false);
+            auth.filter(exchange, ex -> {
+                called.set(true);
+                return Mono.empty();
+            }).block();
+            assertFalse(called.get());
+            assertEquals(HttpStatus.FORBIDDEN, exchange.getResponse().getStatusCode());
+        }
+
+        var allowed = MockServerWebExchange.from(MockServerHttpRequest.get("/api/orders/42/pay-confirmed")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).build());
+        AtomicReference<Boolean> ok = new AtomicReference<>(false);
+        auth.filter(allowed, ex -> {
+            ok.set(true);
+            return Mono.empty();
+        }).block();
+        assertTrue(ok.get());
+    }
 }

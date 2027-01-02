@@ -187,6 +187,8 @@ class EventComparisonTest(unittest.TestCase):
                     t.data['merchant_wait_ms'] = 64 if arm == 'merchant' else 0
                 if suite in pair.HEADER_PAIRS:
                     t.data['combine_trace'] = arm == 'headers'
+                if suite in pair.CRYPTO_PAIRS:
+                    t.data['fast_crypto'] = arm == 'crypto'
                 with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
                     order = t.service_options('order', 'order', 23183)
                     gateway = t.service_options('gateway', 'gateway', 23180)
@@ -208,6 +210,8 @@ class EventComparisonTest(unittest.TestCase):
                     offset = 'true' if arm == 'offset' else 'false'
                     expected_order.extend([f'--mall.order.kafka-durable.fetch-wait-ms={wait}',
                                            f'--mall.order.kafka-durable.group-offsets={offset}'])
+                if suite in pair.CRYPTO_PAIRS:
+                    expected_order.append('--mall.checkout.fast-crypto=' + str(arm == 'crypto').lower())
                 self.assertEqual(expected_order, order[:-1])
                 self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm == 'reuse').lower(), order[-1])
                 expected_flags = ['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()]
@@ -215,6 +219,8 @@ class EventComparisonTest(unittest.TestCase):
                     expected_flags.insert(0, '--mall.gateway.payment-priority.hold-recovery=' + str(arm == 'hold').lower())
                 if suite in pair.HEADER_PAIRS:
                     expected_flags.insert(0, '--mall.gateway.combine-trace-headers=' + str(arm == 'headers').lower())
+                if suite in pair.CRYPTO_PAIRS:
+                    expected_flags.insert(0, '--mall.checkout.fast-crypto=' + str(arm == 'crypto').lower())
                 self.assertEqual(expected_flags, gateway)
                 expected = (10, 20) if suite == pair.CREATED_PAIR else (10, 20, 40)
                 if suite in pair.PAYMENT_PAIRS:
@@ -340,6 +346,20 @@ class EventComparisonTest(unittest.TestCase):
                 pair.verify_trace_rewrites(row, enabled)
         row['delta']['trace_deferred'] = 6
         pair.verify_trace_rewrites(row, True)
+
+    def test_fast_crypto_requires_full_buyer_coverage_across_services(self):
+        self.assertEqual(('baseline', 'crypto'), pair.PROFILES[pair.CRYPTO_PAIRS[0]])
+        self.assertEqual(('crypto', 'baseline'), pair.PROFILES[pair.CRYPTO_PAIRS[1]])
+        row = dict(planned=10, delta=dict(direct_verified=0, compact_issued=0, compact_verified=0))
+        pair.verify_fast_crypto(row, False)
+        with self.assertRaises(RuntimeError):
+            pair.verify_fast_crypto(row, True)
+        row['delta'] = dict(direct_verified=10, compact_issued=10, compact_verified=4)
+        for enabled in (True, False):
+            with self.assertRaises(RuntimeError):
+                pair.verify_fast_crypto(row, enabled)
+        row['delta']['compact_verified'] = 5
+        pair.verify_fast_crypto(row, True)
 
     def test_merchant_fetch_evidence_requires_every_posting_and_distinguishes_duplicates(self):
         self.assertEqual(('baseline', 'merchant'), pair.PROFILES[pair.MERCHANT_PAIRS[0]])

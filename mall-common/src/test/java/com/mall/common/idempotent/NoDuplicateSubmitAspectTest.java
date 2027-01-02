@@ -267,4 +267,50 @@ class NoDuplicateSubmitAspectTest {
         assertEquals("anon-ok", aspect.around(pjp, windowAnno));
         verify(valueOps, times(2)).setIfAbsent(startsWith("idempotent:submit:anon:"), anyString(), any(Duration.class));
     }
+
+    @Test
+    void fastCryptoCachesProvidersAndMethodSignaturesWithIdenticalRedisKeys() {
+        var registry = new SimpleMeterRegistry();
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps = mock();
+        when(redis.opsForValue()).thenReturn(valueOps);
+        when(valueOps.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true, true, false);
+        BusinessMetrics metrics = mock(BusinessMetrics.class);
+        ObjectMapper mapper = new ObjectMapper();
+        ObjectProvider<StringRedisTemplate> redisProvider = providerOf(redis);
+        ObjectProvider<BusinessMetrics> metricsProvider = providerOf(metrics);
+        ObjectProvider<ObjectMapper> mapperProvider = providerOf(mapper);
+
+        var baseline = new NoDuplicateSubmitAspect(providerOf(redis), providerOf(metrics), providerOf(mapper));
+        var fast = new NoDuplicateSubmitAspect(redisProvider, metricsProvider, mapperProvider);
+        fast.configureInFlight(false, providerOf(registry));
+        fast.configureFastCrypto(true);
+
+        var baselineProxy = new AspectJProxyFactory(new TargetBean());
+        baselineProxy.addAspect(baseline);
+        TargetBean baselineTarget = baselineProxy.getProxy();
+
+        var fastProxy = new AspectJProxyFactory(new TargetBean());
+        fastProxy.addAspect(fast);
+        TargetBean fastTarget = fastProxy.getProxy();
+
+        UserContext.set(404L, "USER");
+        try {
+            assertEquals("proxied:ORD-9", baselineTarget.lockedWindowMethod("ORD-9"));
+            assertEquals("proxied:ORD-9", fastTarget.lockedWindowMethod("ORD-9"));
+            assertThrows(BizException.class, () -> fastTarget.lockedWindowMethod("ORD-9"));
+            var keys = org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(valueOps, times(3)).setIfAbsent(keys.capture(), anyString(), any(Duration.class));
+            assertEquals(keys.getAllValues().get(0), keys.getAllValues().get(1));
+            assertEquals(keys.getAllValues().get(1), keys.getAllValues().get(2));
+            verify(redisProvider, times(1)).getIfAvailable();
+            verify(mapperProvider, times(1)).getIfAvailable();
+            verify(metricsProvider, times(1)).getIfAvailable();
+            assertEquals(1.0, registry.get("mall.submit.fast_crypto.enabled").gauge().value());
+        } finally {
+            baseline.close();
+            fast.close();
+            registry.close();
+        }
+    }
 }
