@@ -52,6 +52,8 @@ KAFKA_ARMS = {
     'component-wallet-catchup-reverse': ('catchup2p', 'prime2p'),
     'component-wallet-servlet': ('catchup2p', 'wide2p'),
     'component-wallet-servlet-reverse': ('wide2p', 'catchup2p'),
+    'component-wallet-lanes': ('catchup2p', 'lanes2p'),
+    'component-wallet-lanes-reverse': ('lanes2p', 'catchup2p'),
     **dict.fromkeys(commit_clock.LADDERS, ('catchup2p',)),
     'component-wallet-grace': ('kafka2p', 'grace2p'),
     'component-wallet-grace-reverse': ('grace2p', 'kafka2p'),
@@ -61,7 +63,7 @@ KAFKA_ARMS = {
     'component-wallet-listen-reverse': ('listen2p', 'kafka2p'),
     'component-wallet-restart': ('kafka2p',),
 }
-BOUNDED_ARMS = ('catchup2p', 'wide2p')
+BOUNDED_ARMS = ('catchup2p', 'wide2p', 'lanes2p')
 PRIME_ARMS = ('prime2p', *BOUNDED_ARMS)
 INTAKE_ARMS = ('intake2p', 'pool2p', *PRIME_ARMS)
 WAIT_ARMS = ('kafka2p', 'listen2p', 'grace2p', 'refresh2p')
@@ -700,6 +702,18 @@ def verify_servlet_budget(row, arm):
                 'Servlet concurrency or JDBC pool changed')
 
 
+def verify_wallet_lanes(row, arm):
+    verify_servlet_budget(row, arm)
+    expected = 2 if arm == 'lanes2p' else 1
+    observed = row['delta']['secondary_entries']
+    require(row['admission_lanes'] == expected and type(observed) is int
+            and 0 <= observed <= row['launched'] // 2, 'Invalid secondary admission count')
+    if expected == 1:
+        require(observed == 0, 'Baseline used a second lane')
+    elif row['launched'] >= 300 and not row['failures']:
+        require(observed > 0, 'Second admission lane unused')
+
+
 def verify_catchup(row, arm):
     writes = row['writes']
     observed = writes.get('catchup')
@@ -845,6 +859,8 @@ class WalletTrial(issuer.ThreadExperiment):
                 if self.data['arm'] in QUEUE_PARTITIONS:
                     options.append('--mall.coupon.redis-wallet.kafka=true')
                     options.append('--mall.coupon.redis-wallet.partitions=' + str(QUEUE_PARTITIONS[self.data['arm']]))
+                    if self.data['arm'] == 'lanes2p':
+                        options.append('--mall.coupon.redis-wallet.admission-lanes=2')
                     if os.environ.get('SUITE') in commit_clock.LISTEN:
                         options.append('--server.tomcat.accept-count=' + str(LISTEN_LIMITS[self.data['arm']]))
                     if self.data['arm'] == 'grace2p':
@@ -863,6 +879,13 @@ class WalletTrial(issuer.ThreadExperiment):
         collect_first = lab.value(coupon, 'mall_coupon_issue_batch_collect_first')
         require(collect_first == int(self.collected), 'Unexpected first request collection policy')
         self.data['observed_collect_first'] = bool(collect_first)
+        if os.environ.get('SUITE') in commit_clock.LANES:
+            lanes = lab.value(coupon, 'mall_coupon_redis_wallet_admission_lanes')
+            count = lab.value(coupon, 'mall_coupon_redis_wallet_admission_secondary_total')
+            require(lanes == (2 if self.data['arm'] == 'lanes2p' else 1)
+                    and count is not None and count >= 0 and count.is_integer(), 'Unverified wallet admission lanes')
+            self.data['admission_lanes'] = int(lanes)
+            counts['secondary_entries'] = int(count)
         for key in ('rows', 'batches', 'eviction_failures'):
             metric = lab.value(coupon, 'mall_coupon_direct_wallet_' + key + '_total')
             if self.direct and not self.redis_wallet:
@@ -1094,6 +1117,9 @@ class WalletTrial(issuer.ThreadExperiment):
         verify_wait_evidence(row, self.data['arm'])
         if os.environ.get('SUITE') in commit_clock.SERVLET:
             verify_servlet_budget(row, self.data['arm'])
+        if os.environ.get('SUITE') in commit_clock.LANES:
+            row['admission_lanes'] = self.data['admission_lanes']
+            verify_wallet_lanes(row, self.data['arm'])
         if os.environ.get('SUITE') in commit_clock.PRIMED:
             verify_catchup(row, self.data['arm'])
         if self.auth:
@@ -1305,6 +1331,8 @@ def verify_arm(data, arm):
             verify_grace(row, arm)
         if os.environ.get('SUITE') in commit_clock.SERVLET:
             verify_servlet_budget(row, arm)
+        if os.environ.get('SUITE') in commit_clock.LANES:
+            verify_wallet_lanes(row, arm)
         if os.environ.get('SUITE') in commit_clock.PRIMED:
             verify_catchup(row, arm)
         if os.environ.get('SUITE') in SCHEDULE_ARMS and row['kind'] == 'probe':

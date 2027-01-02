@@ -315,6 +315,8 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-catchup-reverse', ('catchup2p', 'prime2p')),
                             ('component-wallet-servlet', ('catchup2p', 'wide2p')),
                             ('component-wallet-servlet-reverse', ('wide2p', 'catchup2p')),
+                            ('component-wallet-lanes', ('catchup2p', 'lanes2p')),
+                            ('component-wallet-lanes-reverse', ('lanes2p', 'catchup2p')),
                             ('component-wallet-ladder', ('catchup2p',)),
                             ('component-wallet-ramp', ('catchup2p',)),
                             ('component-wallet-grace', ('kafka2p', 'grace2p')),
@@ -366,10 +368,10 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual('4000' if fixed else None, env.get('WALLET_FIXED_TARGET'))
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
                     self.assertEqual(256 if arm == 'wide2p' else 128, runner.servlet_limit)
-                    self.assertEqual(arm in ('intake2p', 'pool2p', 'prime2p', 'catchup2p', 'wide2p'),
+                    self.assertEqual(arm in ('intake2p', 'pool2p', 'prime2p', 'catchup2p', 'wide2p', 'lanes2p'),
                                      env.get('WALLET_INTAKE_ONLY') == 'true')
-                    self.assertEqual('1000' if arm in ('prime2p', 'catchup2p', 'wide2p') else None, env.get('WALLET_PRIME'))
-                    self.assertEqual('bounded' if arm in ('catchup2p', 'wide2p') else None, env.get('WALLET_CATCHUP'))
+                    self.assertEqual('1000' if arm in ('prime2p', 'catchup2p', 'wide2p', 'lanes2p') else None, env.get('WALLET_PRIME'))
+                    self.assertEqual('bounded' if arm in ('catchup2p', 'wide2p', 'lanes2p') else None, env.get('WALLET_CATCHUP'))
                     if suite in trial.commit_clock.PRIME:
                         self.assertEqual('true', env['WALLET_HTTP_TRACE'])
                         observed = trial.wallet_plan(False, False, arm)
@@ -383,7 +385,7 @@ class DirectWalletTest(unittest.TestCase):
                         options.remove('--server.tomcat.accesslog.directory=' + str(runner.directory))
                     self.assertEqual('1536' if arm == 'pool2p' else None, env.get('WALLET_PRECONNECT'))
                     queued = arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p', 'pool2p', 'grace2p',
-                                     'prime2p', 'refresh2p', 'catchup2p', 'wide2p')
+                                     'prime2p', 'refresh2p', 'catchup2p', 'wide2p', 'lanes2p')
                     wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm == 'redis24' or queued else '8')
                     self.assertIn(wake, options)
                     switch = '--mall.coupon.redis-wallet.kafka=true'
@@ -401,9 +403,23 @@ class DirectWalletTest(unittest.TestCase):
                     if queued:
                         options.remove(switch)
                         options.remove('--mall.coupon.redis-wallet.partitions=' + ('8' if arm == 'kafka24' else '2'))
+                    if arm == 'lanes2p':
+                        options.remove('--mall.coupon.redis-wallet.admission-lanes=2')
                     profiles.append([option for option in options if option != wake])
-                if 'redis24' in arms or 'kafka2p' in arms or 'pool2p' in arms or 'prime2p' in arms or 'wide2p' in arms:
+                if set(arms).intersection(('redis24', 'kafka2p', 'pool2p', 'prime2p', 'wide2p', 'lanes2p')):
                     self.assertEqual(*profiles)
+
+    def test_warm_wallet_lanes_require_observed_traffic_and_identical_worker_budgets(self):
+        observed = dict(threads=128, pool=16)
+        row = dict(admission_before=observed, admission_after=observed, launched=301, failures={},
+                   admission_lanes=2, delta=dict(secondary_entries=149))
+        trial.verify_wallet_lanes(row, 'lanes2p')
+        for value in (0, -1, 151, True):
+            with self.assertRaises(RuntimeError):
+                trial.verify_wallet_lanes(row | dict(delta=dict(secondary_entries=value)), 'lanes2p')
+        with self.assertRaises(RuntimeError):
+            trial.verify_wallet_lanes(row | dict(admission_lanes=1), 'catchup2p')
+        trial.verify_wallet_lanes(row | dict(admission_lanes=1, delta=dict(secondary_entries=0)), 'catchup2p')
 
     @patch.dict(trial.os.environ, SUITE='component-wallet-ladder', GITHUB_EVENT_NAME='workflow_dispatch')
     def test_ladder_bounds_apply_only_to_the_selected_stages_and_stack(self):

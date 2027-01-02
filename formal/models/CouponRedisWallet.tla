@@ -30,6 +30,17 @@ Allocate(sequence, k) ==
   THEN [sequence EXCEPT ![k] = Cardinality(Funded(sequence)) + 1]
   ELSE sequence
 
+QueueOf(k, hot) == IF hot THEN Buyer(k) % 2 ELSE 0
+LaneRaces ==
+  \A a,b \in Keys :
+    LET first == Allocate(ids, a)
+        after == Allocate(first, b)
+        added == Funded(after) \ Funded(ids)
+    IN /\ Cardinality(added) <= remaining
+       /\ (remaining = 1 /\ first # ids => after = first)
+       /\ (QueueOf(a, FALSE) # QueueOf(a, TRUE) => Allocate(first, a) = first)
+       /\ \A k \in Funded(first) : after[k] = first[k]
+
 Batch(a, b) ==
   LET after == Allocate(Allocate(ids, a), b)
       added == Funded(after) \ Funded(ids)

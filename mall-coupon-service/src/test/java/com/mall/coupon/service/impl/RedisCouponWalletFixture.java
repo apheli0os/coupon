@@ -67,6 +67,7 @@ import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -141,6 +142,7 @@ public final class RedisCouponWalletFixture {
                 verifyCompetingDelivery(wallet, registry);
                 verifyRecovery(wallet, registry);
                 verifyExpiredRecovery(wallet, registry);
+                verifySharedLastGrant();
             } finally {
                 registry.close();
                 cleanup();
@@ -149,6 +151,51 @@ public final class RedisCouponWalletFixture {
         } finally {
             jdbc.execute("ALTER TABLE coupon_template DROP COLUMN redis_issue_epoch");
         }
+    }
+
+    private void verifySharedLastGrant() throws Exception {
+        long template = create(1, 1);
+        templates.publish(template);
+        var allocator = spy(grants);
+        var ready = new CountDownLatch(2);
+        doAnswer(invocation -> {
+            ready.countDown();
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            return invocation.callRealMethod();
+        }).when(allocator).allocate(any(), anyList());
+        var pool = Executors.newFixedThreadPool(2);
+        var registry = new SimpleMeterRegistry();
+        try {
+            var wallet = wallet(allocator, rows, registry);
+            wallet.forClaim(template);
+            var batcher = new CouponIssueBatcher(context.getBean(CouponIssueLedger.class),
+                    new CouponIssueMetrics(registry), 16, 32, 2000);
+            ReflectionTestUtils.setField(batcher, "redisWallet", wallet);
+            batcher.configureRedisAdmissionLanes(2, registry);
+            var replies = pool.invokeAll(List.<Callable<CouponClaimReceipt>>of(
+                    () -> claimLastGrant(batcher, template, BUYER),
+                    () -> claimLastGrant(batcher, template, BUYER + 1)), 15, TimeUnit.SECONDS);
+            var first = replies.get(0).get();
+            var second = replies.get(1).get();
+            boolean firstWins = first.state() == CouponClaimReceipt.State.DELIVERED;
+            var winner = firstWins ? first : second;
+            assertEquals(CouponClaimReceipt.State.DELIVERED, winner.state());
+            assertEquals(CouponClaimReceipt.rejected(1004), firstWins ? second : first);
+            assertEquals(1.0, registry.get("mall.coupon.redis.wallet.admission.secondary").counter().count());
+            assertEquals(winner, claimLastGrant(batcher, template, firstWins ? BUYER : BUYER + 1));
+            assertEquals(0, batcher.activeLaneCount());
+            assertEquals("0", redis.opsForHash().get(hash(template), "remaining"));
+            assertAccounts(template, 1);
+        } finally {
+            pool.shutdownNow();
+            registry.close();
+        }
+    }
+
+    private static CouponClaimReceipt claimLastGrant(CouponIssueBatcher batcher, long template, long buyer) {
+        return batcher.accept(template, buyer, "last-grant", () -> {
+            throw new AssertionError("Unexpected admission rejection");
+        }).walletReceipt();
     }
 
     private void verifyKafka(KafkaTemplate<String, Object> producer, SimpleMeterRegistry registry) {

@@ -118,7 +118,12 @@ class CloudWalletSamplesTest(unittest.TestCase):
         for suite in clock.PRIMED:
             self.assertIn(suite, clock.TARGET)
             self.assertIn(suite, clock.SUITES)
-            for arm in (("catchup2p", "wide2p") if suite in clock.SERVLET else ("prime2p", "catchup2p")):
+            arms = ("catchup2p", "wide2p") if suite in clock.SERVLET else ("prime2p", "catchup2p")
+            if suite in clock.LANES:
+                arms = ("catchup2p", "lanes2p")
+            if suite in clock.LADDERS:
+                arms = ("catchup2p",)
+            for arm in arms:
                 with TemporaryDirectory() as directory, patch.object(clock.lab, "check_host"), \
                         patch.dict(clock.os.environ, SUITE=suite, GITHUB_EVENT_NAME="workflow_dispatch",
                                    WALLET_JAVA_SAMPLES="true"), \

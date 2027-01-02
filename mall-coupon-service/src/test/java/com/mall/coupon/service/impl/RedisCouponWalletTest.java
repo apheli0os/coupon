@@ -34,8 +34,10 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.doAnswer;
@@ -437,6 +439,30 @@ class RedisCouponWalletTest {
         template.setStatus(com.mall.coupon.domain.enums.CouponEnums.TEMPLATE_ENDED);
         assertEquals(template, wallet.forClaim(51));
         verify(templates, times(4)).findReadOnly(51);
+    }
+
+    @Test
+    void hotActiveHintUsesOnlyCachedActiveRedisTemplateWithoutExtraReads() {
+        var templates = mock(com.mall.coupon.mapper.CouponTemplateMapper.class);
+        var wallet = new RedisCouponWallet(templates, grants, rows, signals, meters);
+        when(templates.findReadOnly(51)).thenReturn(template);
+        assertFalse(wallet.isHotActive(51));
+        verifyNoInteractions(templates, grants, rows);
+        assertNull(wallet.forClaim(51));
+        assertFalse(wallet.isHotActive(51));
+        template.setRedisIssueEpoch("e");
+        template.setStatus(com.mall.coupon.domain.enums.CouponEnums.TEMPLATE_DRAFT);
+        assertEquals(template, wallet.forClaim(51));
+        assertFalse(wallet.isHotActive(51));
+        template.setStatus(com.mall.coupon.domain.enums.CouponEnums.TEMPLATE_ACTIVE);
+        assertEquals(template, wallet.forClaim(51));
+        assertTrue(wallet.isHotActive(51));
+        assertTrue(wallet.isHotActive(51));
+        verify(templates, times(3)).findReadOnly(51);
+        verifyNoInteractions(grants, rows);
+        wallet.close(template);
+        assertFalse(wallet.isHotActive(51));
+        verify(templates, times(3)).findReadOnly(51);
     }
 
     @Test

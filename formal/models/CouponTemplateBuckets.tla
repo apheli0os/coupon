@@ -4,6 +4,14 @@ EXTENDS Naturals, FiniteSets
 Buckets == {0, 1}
 Buyers == 1..4
 BucketOf(u) == u % 2
+AdmissionRoute(u, redis, hot, n) ==
+    [stock |-> IF redis THEN 0 ELSE BucketOf(u), lane |-> IF redis /\ hot THEN u % n ELSE 0]
+DeliveryLaneIsolation ==
+    \A u \in Buyers, hot \in BOOLEAN, n \in {1, 2} :
+        /\ AdmissionRoute(u, TRUE, hot, n).stock = 0
+        /\ AdmissionRoute(u, FALSE, hot, n) = [stock |-> BucketOf(u), lane |-> 0]
+        /\ AdmissionRoute(u, TRUE, hot, n).lane \in 0..(n - 1)
+ASSUME DeliveryLaneIsolation
 DeliveryPartition(u, offset) == (BucketOf(u) + offset) % Cardinality(Buckets)
 BucketAffinity ==
     \A offset \in Buckets, u,v \in Buyers :
