@@ -778,3 +778,23 @@ class CloudCheckoutTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             cost_runner.data['experiment'] = 'component-wallet-p0'
             cost_runner.run_driver(510000000, 1, 1, setup_payload='{}')
+
+    def test_audit_retries_verified_payments_within_deadline_until_async_settlement_finishes(self):
+        runner = Runner.__new__(Runner)
+        runner.lanes = 4
+        runner.redis_issuance = True
+        runner.data = dict(experiment='component-event-idle-converge')
+        row = dict(planned=2, paid=2, first=0, activity='1', template='2')
+        counts = dict(orders=2, charges=2, postings=2, issues=0, wallet=2, settlements=2,
+                      records=2, sold=2, stock=2, received=0, quota=2, closed=2,
+                      contributions=2, quarantine=0)
+        receipts = [(0, 'ord-0', '10', 0, 0, '1:1:1'), (1, 'ord-1', '11', 1, 0, '1:2:1')]
+        found = [tuple(map(str, item)) for item in receipts]
+        runner.accounting = lambda _: dict(counts)
+        calls = [found[:1], found]
+        runner.verified_payments = lambda _: calls.pop(0)
+        runner.inventory = lambda r, rec: True
+        with patch('cloud_checkout.time.sleep'):
+            self.assertTrue(runner.audit(row, receipts))
+        self.assertEqual(2, row['matched_receipts'])
+        self.assertEqual([], calls)

@@ -102,7 +102,13 @@ class KafkaDurableBatchSqlTest {
                 } else {
                     assertFalse(mapper.noReplayOrBlockedAllocation(pair), "History check " + i);
                 }
+                boolean leanBlocked = i == 0 || i == 1 || i == 4;
+                assertEquals(!leanBlocked, mapper.noBlockedAllocation(pair), "Lean batch check " + i);
+                assertEquals(!leanBlocked, mapper.isNewAllocationLean(
+                        last.kafkaPartition(), last.kafkaOffset(), id, last.activityId(), last.userId()),
+                        "Lean single check " + i);
                 assertTrue(mapper.noReplayOrBlockedAllocation(rows(2, 700 + i * 10)));
+                assertTrue(mapper.noBlockedAllocation(rows(2, 700 + i * 10)));
             }
         }
     }

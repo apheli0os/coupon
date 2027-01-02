@@ -45,10 +45,11 @@ LEAN_POLL_PAIRS = ('component-event-lean-poll', 'component-event-lean-poll-rever
 ASYNC_BATCH_PAIRS = ('component-event-async-batch', 'component-event-async-batch-reverse')
 LEAN_BROKER_PAIRS = ('component-event-lean-broker', 'component-event-lean-broker-reverse')
 IDLE_CONVERGE_PAIRS = ('component-event-idle-converge', 'component-event-idle-converge-reverse')
+LOCAL_QUOTA_PAIRS = ('component-event-local-quota', 'component-event-local-quota-reverse')
 PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS, *SUBMIT_PAIRS, *INDEX_PAIRS, *SHARE_PAIRS, *COMPAT_PAIRS,
                  *ASSIST_PAIRS, *BROKER_PAIRS, *ORDER_PAIRS, *MERCHANT_PAIRS, *HEADER_PAIRS, *CRYPTO_PAIRS,
                  *KAFKA_POLL_PAIRS, *ORDER_FAST_PAIRS, *LOW_WRITE_PAIRS, *LEAN_POLL_PAIRS, *ASYNC_BATCH_PAIRS,
-                 *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS)
+                 *LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS, *LOCAL_QUOTA_PAIRS)
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -70,12 +71,12 @@ def batch_profile_options(profile, service):
     require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded', 'hold',
                         'local', 'omit', 'shared', 'compact', 'assist', 'broker-c1', 'fill', 'offset', 'singlelane',
                         'merchant', 'uncompressed', 'headers', 'crypto', 'kafkapoll', 'orderfast', 'lowwrite',
-                        'leanpoll', 'asyncbatch', 'leanbroker', 'idleconverge'),
+                        'leanpoll', 'asyncbatch', 'leanbroker', 'idleconverge', 'localquota'),
             'Unsupported checkout batch profile')
     if service == 'order':
-        return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack', 'leanpoll', 'asyncbatch', 'leanbroker', 'idleconverge')).lower()]
+        return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack', 'leanpoll', 'asyncbatch', 'leanbroker', 'idleconverge', 'localquota')).lower()]
     if service == 'seckill':
-        return ['--mall.seckill.sales.fast-insert=' + str(profile in ('batch', 'lowwrite', 'leanpoll', 'asyncbatch', 'leanbroker', 'idleconverge')).lower()]
+        return ['--mall.seckill.sales.fast-insert=' + str(profile in ('batch', 'lowwrite', 'leanpoll', 'asyncbatch', 'leanbroker', 'idleconverge', 'localquota')).lower()]
     return []
 
 
@@ -276,7 +277,7 @@ class WalletCapacityCheckout(wallet_checkout.WalletCheckout):
             combined_binding=True,
             identity_reuse=True,
             combined_quota=True,
-            outbox_wake_delay_ms=100 if (self.batch_profile in ('asyncbatch', 'leanbroker', 'idleconverge') or self.experiment in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS)) else (75 if self.batch_profile == 'batch' else 25),
+            outbox_wake_delay_ms=100 if (self.batch_profile in ('asyncbatch', 'leanbroker', 'idleconverge', 'localquota') or self.experiment in (*LEAN_BROKER_PAIRS, *IDLE_CONVERGE_PAIRS, *LOCAL_QUOTA_PAIRS)) else (75 if self.batch_profile == 'batch' else 25),
             gateway_payment_observation=True,
             order_checkout_observation=True,
         )

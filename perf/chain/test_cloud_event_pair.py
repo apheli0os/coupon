@@ -175,10 +175,10 @@ class EventComparisonTest(unittest.TestCase):
             for arm in pair.PROFILES[suite]:
                 t = pair.EventTrial.__new__(pair.EventTrial)
                 t.experiment, t.idle_pair = suite, True
-                t.data = dict(background_order_flags=cloud_background.settings(True, wait_ms=2000 if suite in (*pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS) and arm in ('leanbroker', 'idleconverge') else 500),
+                t.data = dict(background_order_flags=cloud_background.settings(True, wait_ms=2000 if (suite in pair.LOCAL_QUOTA_PAIRS or (suite in (*pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS) and arm in ('leanbroker', 'idleconverge'))) else 500),
                               hold_recovery=arm == 'hold', local_submit=arm == 'local',
                               early_intake=arm == 'early',
-                              reuse_created=suite in (*pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS) or arm in ('reuse', 'leanpoll', 'asyncbatch'))
+                              reuse_created=suite in (*pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS) or arm in ('reuse', 'leanpoll', 'asyncbatch'))
                 if suite in pair.COMPAT_PAIRS:
                     t.data['compatibility_workers'] = 1 if arm == 'compact' else 8
                 if suite in pair.ASSIST_PAIRS:
@@ -238,28 +238,39 @@ class EventComparisonTest(unittest.TestCase):
                     t.data['idle_converge_opt'] = arm == 'idleconverge'
                     t.data['durable_concurrency'] = 8
                     t.data['compatibility_workers'] = 1
+                if suite in pair.LOCAL_QUOTA_PAIRS:
+                    t.data['fast_crypto'] = True
+                    t.data['kafka_poll_opt'] = True
+                    t.data['order_fast_opt'] = True
+                    t.data['low_write_opt'] = True
+                    t.data['async_batch_opt'] = True
+                    t.data['idle_converge_opt'] = True
+                    t.data['local_quota_opt'] = arm == 'localquota'
+                    t.data['durable_concurrency'] = 8
+                    t.data['compatibility_workers'] = 1
                 with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
                     order = t.service_options('order', 'order', 23183)
                     gateway = t.service_options('gateway', 'gateway', 23180)
                 if suite in pair.SUBMIT_PAIRS:
                     self.assertEqual('--mall.submit.local-inflight=' + str(arm == 'local').lower(), order.pop())
-                expected_order = cloud_background.settings(True, wait_ms=2000 if suite in (*pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS) and arm in ('leanbroker', 'idleconverge') else 500)
+                expected_order = cloud_background.settings(True, wait_ms=2000 if (suite in pair.LOCAL_QUOTA_PAIRS or (suite in (*pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS) and arm in ('leanbroker', 'idleconverge'))) else 500)
                 if suite in pair.MERCHANT_PAIRS:
                     expected_order.append('--mall.order.payment.merchant-fetch-wait-ms=' + ('64' if arm == 'merchant' else '0'))
                 if suite in (*pair.COMPAT_PAIRS, *pair.KAFKA_POLL_PAIRS, *pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS,
-                             *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS):
-                    expected_order.append('--mall.order.kafka.compatibility-workers=' + ('1' if arm in ('compact', 'kafkapoll') or suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS) else '8'))
-                if (suite in pair.KAFKA_POLL_PAIRS and arm == 'kafkapoll') or suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS):
+                             *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS,
+                             *pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS):
+                    expected_order.append('--mall.order.kafka.compatibility-workers=' + ('1' if arm in ('compact', 'kafkapoll') or suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS) else '8'))
+                if (suite in pair.KAFKA_POLL_PAIRS and arm == 'kafkapoll') or suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS):
                     expected_order.append('--mall.order.kafka.dlq-concurrency=1')
-                if suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS):
-                    ff = str(arm == 'orderfast' or suite in (*pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS)).lower()
+                if suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS):
+                    ff = str(arm == 'orderfast' or suite in (*pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS)).lower()
                     expected_order.extend([
                         '--mall.internal.http.pooled-client=' + ff,
                         '--mall.order.coupon.direct-bind=' + ff,
                         '--mall.order.payment.cache-active-flag-check=' + ff,
                     ])
-                if suite in (*pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS):
-                    lf = str(arm == 'lowwrite' or suite in (*pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS)).lower()
+                if suite in (*pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS):
+                    lf = str(arm == 'lowwrite' or suite in (*pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS)).lower()
                     expected_order.extend([
                         '--mall.submit.local-inflight=' + lf,
                         '--mall.order.coupon.local-inflight-submit=' + lf,
@@ -270,7 +281,7 @@ class EventComparisonTest(unittest.TestCase):
                         '--mall.order.payment.merchant-workers=1',
                         '--mall.order.outbox-poll-ms=500',
                     ])
-                if (suite in pair.ASYNC_BATCH_PAIRS and arm == 'asyncbatch') or suite in (*pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS):
+                if (suite in pair.ASYNC_BATCH_PAIRS and arm == 'asyncbatch') or suite in (*pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS):
                     expected_order.extend([
                         '--mall.order.kafka.isolated-concurrency=1',
                         '--mall.order.outbox-poll-ms=500',
@@ -281,9 +292,10 @@ class EventComparisonTest(unittest.TestCase):
                         '--mall.order.kafka.idle-fetch-wait-ms=2000',
                         '--mall.order.kafka.isolated-fetch-wait-ms=2000',
                     ])
-                if suite in pair.IDLE_CONVERGE_PAIRS:
-                    expected_order.append('--mall.order.kafka-durable.lean-allocation-check=' + str(arm == 'idleconverge').lower())
-                    if arm == 'idleconverge':
+                if suite in (*pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS):
+                    ic_on = suite in pair.LOCAL_QUOTA_PAIRS or arm == 'idleconverge'
+                    expected_order.append('--mall.order.kafka-durable.lean-allocation-check=' + str(ic_on).lower())
+                    if ic_on:
                         expected_order.extend([
                             '--mall.order.kafka.idle-fetch-wait-ms=2000',
                             '--mall.order.kafka.isolated-fetch-wait-ms=2000',
@@ -302,10 +314,11 @@ class EventComparisonTest(unittest.TestCase):
                 if suite in pair.CRYPTO_PAIRS:
                     expected_order.append('--mall.checkout.fast-crypto=' + str(arm == 'crypto').lower())
                 if suite in (*pair.KAFKA_POLL_PAIRS, *pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS,
-                             *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS):
+                             *pair.LEAN_POLL_PAIRS, *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS,
+                             *pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS):
                     expected_order.append('--mall.checkout.fast-crypto=true')
                 self.assertEqual(expected_order, order[:-1])
-                self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(suite in (*pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS) or arm in ('reuse', 'leanpoll', 'asyncbatch')).lower(), order[-1])
+                self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(suite in (*pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS, *pair.LOCAL_QUOTA_PAIRS) or arm in ('reuse', 'leanpoll', 'asyncbatch')).lower(), order[-1])
                 expected_flags = ['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()]
                 if suite in pair.HOLD_PAIRS:
                     expected_flags.insert(0, '--mall.gateway.payment-priority.hold-recovery=' + str(arm == 'hold').lower())
@@ -315,9 +328,12 @@ class EventComparisonTest(unittest.TestCase):
                     expected_flags.insert(0, '--mall.checkout.fast-crypto=true')
                     expected_flags.insert(0, '--mall.gateway.adaptive.kafka.skip-caught-up-offsets=' + str(arm == 'kafkapoll').lower())
                 if suite in (*pair.ORDER_FAST_PAIRS, *pair.LOW_WRITE_PAIRS, *pair.LEAN_POLL_PAIRS,
-                             *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS):
+                             *pair.ASYNC_BATCH_PAIRS, *pair.LEAN_BROKER_PAIRS, *pair.IDLE_CONVERGE_PAIRS,
+                             *pair.LOCAL_QUOTA_PAIRS):
                     expected_flags.insert(0, '--mall.checkout.fast-crypto=true')
                     expected_flags.insert(0, '--mall.gateway.adaptive.kafka.skip-caught-up-offsets=true')
+                if suite in pair.LOCAL_QUOTA_PAIRS:
+                    expected_flags.insert(-1, '--mall.gateway.combined-quota.local-bucket=' + str(arm == 'localquota').lower())
                 if suite in pair.CRYPTO_PAIRS:
                     expected_flags.insert(0, '--mall.checkout.fast-crypto=' + str(arm == 'crypto').lower())
                 self.assertEqual(expected_flags, gateway)
@@ -967,8 +983,7 @@ class EventComparisonTest(unittest.TestCase):
                 idle_consumers=dict(seconds=4.1, activity={k: dict(fetch=8) for k in cloud_background.GROUPS}),
                 end_offsets=dict(legacy=[0] * 8, sql=[0] * 8, current=[38] * 8),
                 stages=[dict(kind='single', final_counts=dict(orders=1)), row],
-                **extra_data,
-            )
+            ) | extra_data
 
         lb_ctrl = stacked_arm(pair.LEAN_BROKER_PAIRS[0], 'baseline', 8, dict(lean_broker_opt=False), {})
         lb_trial = stacked_arm(pair.LEAN_BROKER_PAIRS[0], 'leanbroker', 4, dict(lean_broker_opt=True), {})
@@ -985,3 +1000,28 @@ class EventComparisonTest(unittest.TestCase):
             bad = copy.deepcopy(ic_trial)
             bad['stages'][1]['delta']['direct_settlement_inserts'] = 299
             pair.paired_rates(ic_ctrl, bad)
+
+        lq_first, lq_rev = pair.LOCAL_QUOTA_PAIRS
+        self.assertEqual(('baseline', 'localquota'), pair.PROFILES[lq_first])
+        self.assertEqual(('localquota', 'baseline'), pair.PROFILES[lq_rev])
+        lq_ctrl = stacked_arm(
+            lq_first, 'baseline', 8,
+            dict(idle_converge_opt=True, local_quota_opt=False,
+                 background_order_flags=cloud_background.settings(True, wait_ms=2000),
+                 coupon_flags=pair.coupon_fetch_flags(True, wallet=True, wait_ms=2000)),
+            dict(lean_allocation_checks=200, direct_single_inserts=180, direct_settlement_inserts=300,
+                 local_bucket_checked=0, local_bucket_denied=0,
+                 quota_combined_checked=1800, quota_combined_reused=1800))
+        lq_trial = stacked_arm(
+            lq_first, 'localquota', 8,
+            dict(idle_converge_opt=True, local_quota_opt=True,
+                 background_order_flags=cloud_background.settings(True, wait_ms=2000),
+                 coupon_flags=pair.coupon_fetch_flags(True, wallet=True, wait_ms=2000)),
+            dict(lean_allocation_checks=200, direct_single_inserts=180, direct_settlement_inserts=300,
+                 local_bucket_checked=1800, local_bucket_denied=0,
+                 quota_combined_checked=1800, quota_combined_reused=1800))
+        self.assertEqual([10], pair.paired_rates(lq_ctrl, lq_trial))
+        with self.assertRaises(RuntimeError):
+            bad_lq = copy.deepcopy(lq_trial)
+            bad_lq['stages'][1]['delta']['local_bucket_checked'] = 1799
+            pair.paired_rates(lq_ctrl, bad_lq)

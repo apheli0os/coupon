@@ -614,6 +614,18 @@ class CouponSettlementServiceImplTest {
         when(settlementMapper.insertLocked(any(CouponSettlement.class))).thenReturn(0);
         assertThrows(IllegalStateException.class,
                 () -> metered.lockCoupon(lockRequest(1001L, "ORD-DIRECT-3", 551L, new BigDecimal("5999.00"))));
+        assertEquals(1.0, registry.get("mall.coupon.lock.direct_inserts").counter().count());
+
+        UserCoupon contested = unusedDiscountCoupon(553L, 1001L);
+        when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-DIRECT-4", 553L)).thenReturn(null);
+        when(userCouponMapper.selectForLock(eq(553L), eq(1001L), any())).thenReturn(contested);
+        when(idGenerator.nextId()).thenReturn(7553L);
+        when(settlementMapper.insertLocked(any(CouponSettlement.class))).thenReturn(1);
+        when(userCouponMapper.lockCoupon(eq(553L), eq(1001L), eq("ORD-DIRECT-4"), any())).thenReturn(0);
+        BizException lockLost = assertThrows(BizException.class,
+                () -> metered.lockCoupon(lockRequest(1001L, "ORD-DIRECT-4", 553L, new BigDecimal("5999.00"))));
+        assertEquals(ResultCode.COUPON_LOCKED.getCode(), lockLost.getCode());
+        assertEquals(1.0, registry.get("mall.coupon.lock.direct_inserts").counter().count());
     }
 
     private OrderQueryResult orderResult(String orderId, int status, Long couponId) {

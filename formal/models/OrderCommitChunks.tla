@@ -63,6 +63,16 @@ LeanDuplicateFallback ==
     /\ phase' = "split" /\ fault' = "duplicate"
     /\ UNCHANGED <<chunks,verified,durable,attempted,acknowledged,replayed>>
 
+ConcurrentDuplicateRollback ==
+    /\ phase = "read" /\ verified = chunks
+    /\ phase' = "reconcile" /\ fault' = "concurrentDuplicate" /\ durable' = chunks
+    /\ UNCHANGED <<chunks,verified,attempted,acknowledged,replayed>>
+
+ReconcileFreshSnapshot ==
+    /\ phase = "reconcile" /\ durable = chunks
+    /\ phase' = "project" /\ replayed' = TRUE
+    /\ UNCHANGED <<chunks,verified,durable,attempted,acknowledged,fault>>
+
 RollbackAuthority ==
     /\ phase = "rollback" /\ durable = 0
     /\ phase' = "isolate"
@@ -72,17 +82,18 @@ CommitQuarantine ==
     /\ phase = "isolate" /\ phase' = "quarantined"
     /\ UNCHANGED <<chunks,verified,durable,attempted,acknowledged,fault,replayed>>
 
-Next == DuplicateOrder \/ LeanDuplicateFallback \/ RollbackAuthority \/ CommitQuarantine \/ Read \/ Reject \/ Write \/ Replay \/ RejectReplay \/ AttemptProjection \/ Restart \/ Ack
+Next == DuplicateOrder \/ LeanDuplicateFallback \/ ConcurrentDuplicateRollback \/ ReconcileFreshSnapshot \/ RollbackAuthority \/ CommitQuarantine \/ Read \/ Reject \/ Write \/ Replay \/ RejectReplay \/ AttemptProjection \/ Restart \/ Ack
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 AtomicCommit == durable \in {0, chunks} /\ (durable > 0 => verified = chunks)
 ReadyToNotify == phase = "project" /\ attempted = 0
 SignalNeedsCommit == ReadyToNotify => (durable = chunks /\ verified = chunks /\ acknowledged = 0)
-NoRejectedNotification == [][(Reject \/ RejectReplay \/ DuplicateOrder \/ LeanDuplicateFallback) => ~ReadyToNotify']_vars
-SuffixCannotEscape == phase \in {"split", "retry"} => (attempted = 0 /\ acknowledged = 0)
+NoRejectedNotification == [][(Reject \/ RejectReplay \/ DuplicateOrder \/ LeanDuplicateFallback \/ ConcurrentDuplicateRollback) => ~ReadyToNotify']_vars
+SuffixCannotEscape == phase \in {"split", "retry", "reconcile"} => (attempted = 0 /\ acknowledged = 0)
 NoEarlyAck == acknowledged <= attempted /\ attempted <= durable /\ acknowledged \in {0, chunks}
 ReplayCannotDoubleWrite == [][durable = chunks => durable' = chunks]_vars
 ProofMismatchCannotAdvance == [][RejectReplay => UNCHANGED <<attempted, acknowledged, durable>>]_vars
 IsolatedNeverCreated == fault = "orderConflict" => durable = 0 /\ acknowledged = 0 /\ attempted = 0
 LeanDuplicateNeverCommits == fault = "duplicate" => durable = 0 /\ acknowledged = 0 /\ attempted = 0
+ConcurrentDuplicateNeverQuarantines == fault = "concurrentDuplicate" => (phase # "quarantined" /\ phase # "isolate")
 EventuallyResolved == <>(phase \in {"split", "done", "quarantined"})
 ====

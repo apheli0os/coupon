@@ -60,6 +60,7 @@ class CheckoutRedisRateLimiterTest {
         private final List<List<String>> calls = new ArrayList<>();
         private List<?> args;
         private Flux<List<Long>> reply = Flux.just(List.of(1L, 5L));
+        private Mono<Boolean> revocationReply = Mono.just(false);
         private int lookups;
         private String text;
 
@@ -70,7 +71,7 @@ class CheckoutRedisRateLimiterTest {
         @Override
         public Mono<Boolean> hasKey(String id) {
             lookups++;
-            return Mono.just(false);
+            return revocationReply;
         }
 
         @Override
@@ -242,6 +243,110 @@ class CheckoutRedisRateLimiterTest {
                             "redis-rate-limiter.burstCapacity", "200")));
                     assertEquals(100, bean.getConfig().get(ROUTE).getReplenishRate());
                     assertEquals(200, bean.getConfig().get(ROUTE).getBurstCapacity());
+                    assertEquals(0.0, context.getBean(MeterRegistry.class)
+                            .get("mall.gateway.quota.local_bucket.enabled").gauge().value());
                 });
+
+        runner.withPropertyValues(
+                        "mall.gateway.combined-quota.enabled=true",
+                        "mall.gateway.combined-quota.local-bucket=true")
+                .run(context -> {
+                    assertNull(context.getStartupFailure());
+                    CheckoutRedisRateLimiter bean = context.getBean(CheckoutRedisRateLimiter.class);
+                    assertSame(bean, context.getBean(RateLimiter.class));
+                    assertEquals(1.0, context.getBean(MeterRegistry.class)
+                            .get("mall.gateway.quota.local_bucket.enabled").gauge().value());
+                });
+    }
+
+    @Test
+    void localBucketUsesReadOnlyRevocationCheckAndEnforcesBurstAndRefill() {
+        var localRegistry = new SimpleMeterRegistry();
+        var localStore = new MemoryRedis(new LettuceConnectionFactory());
+        var script = new DefaultRedisScript<List<Long>>();
+        script.setScriptText("return {1,5}");
+        var localLimiter = new CheckoutRedisRateLimiter(localStore, script, null, localRegistry, true, now::get);
+        localLimiter.getConfig().put(ROUTE, new RedisRateLimiter.Config().setReplenishRate(3)
+                .setBurstCapacity(7).setRequestedTokens(2));
+        var localAuth = filter(localStore, localLimiter);
+        var quota = new RequestRateLimiterGatewayFilterFactory(localLimiter, new GatewayRateLimitConfig().userKeyResolver())
+                .apply(new RequestRateLimiterGatewayFilterFactory.Config());
+
+        for (String expectedRemaining : List.of("5", "3", "1")) {
+            var exchange = exchange(ROUTE);
+            localAuth.filter(exchange, front -> quota.filter(front, downstream -> {
+                downstream.getResponse().setStatusCode(HttpStatus.OK);
+                return downstream.getResponse().setComplete();
+            })).block();
+            assertEquals(HttpStatus.OK, exchange.getResponse().getStatusCode());
+            assertEquals(expectedRemaining, exchange.getResponse().getHeaders().getFirst("X-RateLimit-Remaining"));
+        }
+
+        var deniedExchange = exchange(ROUTE);
+        localAuth.filter(deniedExchange, ignored -> Mono.error(new AssertionError("unexpected dispatch"))).block();
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, deniedExchange.getResponse().getStatusCode());
+        assertEquals("1", deniedExchange.getResponse().getHeaders().getFirst("X-RateLimit-Remaining"));
+
+        now.addAndGet(1_000L);
+        var refilledExchange = exchange(ROUTE);
+        localAuth.filter(refilledExchange, front -> quota.filter(front, downstream -> {
+            downstream.getResponse().setStatusCode(HttpStatus.OK);
+            return downstream.getResponse().setComplete();
+        })).block();
+        assertEquals(HttpStatus.OK, refilledExchange.getResponse().getStatusCode());
+        assertEquals("2", refilledExchange.getResponse().getHeaders().getFirst("X-RateLimit-Remaining"));
+
+        assertTrue(localStore.calls.isEmpty());
+        assertEquals(5, localStore.lookups);
+        assertEquals(1.0, localRegistry.get("mall.gateway.quota.local_bucket.enabled").gauge().value());
+        assertEquals(5.0, localRegistry.get("mall.gateway.quota.combined.checked").counter().count());
+        assertEquals(4.0, localRegistry.get("mall.gateway.quota.combined.reused").counter().count());
+        assertEquals(5.0, localRegistry.get("mall.gateway.quota.local_bucket.checked").counter().count());
+        assertEquals(1.0, localRegistry.get("mall.gateway.quota.local_bucket.denied").counter().count());
+        localRegistry.close();
+    }
+
+    @Test
+    void localBucketFailsClosedOnRevokedEmptyAndRedisErrorWithoutDebitingTokens() {
+        var localRegistry = new SimpleMeterRegistry();
+        var localStore = new MemoryRedis(new LettuceConnectionFactory());
+        var script = new DefaultRedisScript<List<Long>>();
+        script.setScriptText("return {1,5}");
+        var localLimiter = new CheckoutRedisRateLimiter(localStore, script, null, localRegistry, true, now::get);
+        localLimiter.getConfig().put(ROUTE, new RedisRateLimiter.Config().setReplenishRate(3)
+                .setBurstCapacity(7).setRequestedTokens(2));
+        var localAuth = filter(localStore, localLimiter);
+
+        localStore.revocationReply = Mono.just(true);
+        var revoked = exchange(ROUTE);
+        localAuth.filter(revoked, ignored -> Mono.error(new AssertionError("unexpected dispatch"))).block();
+        assertEquals(HttpStatus.UNAUTHORIZED, revoked.getResponse().getStatusCode());
+        assertNull(revoked.getResponse().getHeaders().getFirst("X-RateLimit-Remaining"));
+
+        localStore.revocationReply = Mono.empty();
+        var empty = exchange(ROUTE);
+        localAuth.filter(empty, ignored -> Mono.error(new AssertionError("unexpected dispatch"))).block();
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, empty.getResponse().getStatusCode());
+        assertEquals(2, localStore.lookups);
+
+        localStore.revocationReply = Mono.error(new IllegalStateException("Redis unavailable"));
+        var errored = exchange(ROUTE);
+        localAuth.filter(errored, ignored -> Mono.error(new AssertionError("unexpected dispatch"))).block();
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, errored.getResponse().getStatusCode());
+
+        localStore.revocationReply = Mono.just(false);
+        var allowed = exchange(ROUTE);
+        var quota = new RequestRateLimiterGatewayFilterFactory(localLimiter, new GatewayRateLimitConfig().userKeyResolver())
+                .apply(new RequestRateLimiterGatewayFilterFactory.Config());
+        localAuth.filter(allowed, front -> quota.filter(front, downstream -> {
+            downstream.getResponse().setStatusCode(HttpStatus.OK);
+            return downstream.getResponse().setComplete();
+        })).block();
+        assertEquals(HttpStatus.OK, allowed.getResponse().getStatusCode());
+        assertEquals("5", allowed.getResponse().getHeaders().getFirst("X-RateLimit-Remaining"));
+        assertTrue(localStore.calls.isEmpty());
+        assertEquals(4, localStore.lookups);
+        assertEquals(1.0, localRegistry.get("mall.gateway.quota.local_bucket.checked").counter().count());
+        localRegistry.close();
     }
 }

@@ -611,6 +611,9 @@ public class KafkaDurableOrderService {
         String orderId = message.getOrderId();
         String requestKey = message.getRequestKey();
         String[] conflictReason = new String[1];
+        boolean outerTransaction = TransactionSynchronizationManager.isActualTransactionActive();
+        boolean[] duplicateRetry = new boolean[1];
+        boolean[] duplicateInserted = new boolean[1];
         Outcome outcome = transactionTemplate.execute(tx -> {
             boolean fresh = combinedCheck && !missingReservation && reservationConflict == null
                     && (leanAllocationCheck
@@ -662,9 +665,19 @@ public class KafkaDurableOrderService {
                 conflictReason[0] = "ORDER_ID_IDENTITY_CONFLICT";
                 return null;
             } catch (DuplicateKeyException duplicate) {
+                if (!outerTransaction) {
+                    tx.setRollbackOnly();
+                    duplicateRetry[0] = true;
+                    duplicateInserted[0] = inserted;
+                    return null;
+                }
                 return resolveDuplicateAllocation(inserted, message, delivery, conflictReason, tx);
             }
         });
+        if (duplicateRetry[0]) {
+            outcome = transactionTemplate.execute(tx ->
+                    resolveDuplicateAllocation(duplicateInserted[0], message, delivery, conflictReason, tx));
+        }
         if (outcome == null) {
             String reason = conflictReason[0] == null ? "ALLOCATION_CONFLICT" : conflictReason[0];
             quarantineMessage(message, partition, offset, reason);
@@ -682,24 +695,32 @@ public class KafkaDurableOrderService {
                 if (matchesIdentity(concurrent, message)) {
                     return reconcileExistingRecord(concurrent, message, delivery, conflictReason);
                 }
-                if (leanAllocationCheck) {
+                tx.setRollbackOnly();
+                conflictReason[0] = "ORDER_ID_IDENTITY_CONFLICT";
+                return null;
+            }
+            DurableRecord byRequest = recordMapper.findByRequest(
+                    message.getActivityId(), message.getUserId(), message.getRequestKey());
+            if (byRequest != null) {
+                if (byRequest.orderId().equals(message.getOrderId())) {
+                    Outcome resolved = reconcileExistingRecord(byRequest, message, delivery, conflictReason);
+                    if (resolved == null) {
+                        tx.setRollbackOnly();
+                    }
+                    return resolved;
+                }
+                tx.setRollbackOnly();
+                conflictReason[0] = "REQUEST_KEY_ORDER_CONFLICT";
+                return null;
+            }
+        } else {
+            SeckillOrder stored = orderMapper.findOwned(message.getOrderId(), message.getUserId());
+            if (stored != null) {
+                try {
+                    verifyOrder(stored, message);
+                } catch (OrderTermsConflict conflict) {
                     tx.setRollbackOnly();
                     conflictReason[0] = "ORDER_ID_IDENTITY_CONFLICT";
-                    return null;
-                }
-            } else if (leanAllocationCheck) {
-                DurableRecord byRequest = recordMapper.findByRequest(
-                        message.getActivityId(), message.getUserId(), message.getRequestKey());
-                if (byRequest != null) {
-                    if (byRequest.orderId().equals(message.getOrderId())) {
-                        Outcome resolved = reconcileExistingRecord(byRequest, message, delivery, conflictReason);
-                        if (resolved == null) {
-                            tx.setRollbackOnly();
-                        }
-                        return resolved;
-                    }
-                    tx.setRollbackOnly();
-                    conflictReason[0] = "REQUEST_KEY_ORDER_CONFLICT";
                     return null;
                 }
             }

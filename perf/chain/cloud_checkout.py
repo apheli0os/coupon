@@ -1205,15 +1205,13 @@ class Runner:
             counts = self.accounting(row)
             row['audit'] = counts
             if counts == expected:
-                break
+                found = self.verified_payments(row)
+                row['matched_receipts'] = len(found)
+                if match_receipts(found, receipts, total, row['first'], lanes, plain=plain):
+                    return self.inventory(row, receipts)
             if row['paid'] != total or time.monotonic() >= deadline:
                 return False
             time.sleep(1)
-        found = self.verified_payments(row)
-        row['matched_receipts'] = len(found)
-        if not match_receipts(found, receipts, total, row['first'], lanes, plain=plain):
-            return False
-        return self.inventory(row, receipts)
 
     def verified_payments(self, row):
         act, tpl, lanes = row['activity'], row['template'], self.lanes

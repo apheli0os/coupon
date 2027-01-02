@@ -52,4 +52,6 @@ Conserved ==
         left[k] + (IF issued[1] = k THEN 1 ELSE 0) + (IF issued[2] = k THEN 1 ELSE 0) = 1
 OnceOnly == [][\A r \in Requests : forwarded[r] # NoKey => forwarded'[r] = forwarded[r]]_vars
 NoSecondDebit == [][(\E r \in Requests, k \in Keys, f \in BOOLEAN : Redeem(r,k,f)) => UNCHANGED left]_vars
+NoDebitOnRevokedOrUnavailable ==
+    [][(\E r \in Requests, k \in Keys, rep \in {"revoked", "unavailable"} : Check(r, k, rep)) => UNCHANGED left]_vars
 ====

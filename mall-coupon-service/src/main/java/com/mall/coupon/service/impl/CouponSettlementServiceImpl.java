@@ -357,6 +357,7 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
 
             boolean locked = false;
             boolean duplicateKey = false;
+            boolean[] usedDirectInsert = new boolean[1];
             final UserCoupon targetCoupon = coupon;
             TxTrace trace = new TxTrace(TransactionSynchronizationManager.isActualTransactionActive(), lockMetrics.start());
             try {
@@ -367,7 +368,7 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
                             if (settlementMapper.insertLocked(settlement) != 1) {
                                 throw new IllegalStateException("Unexpected coupon settlement insert count");
                             }
-                            recordDirectInsert();
+                            usedDirectInsert[0] = true;
                         } else {
                             settlementMapper.insert(settlement);
                         }
@@ -435,7 +436,7 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
             }
 
             CouponLockResult result = buildLockResult(coupon, priced.discountAmount(), priced.payAmount());
-            onLockCommitted(settlement);
+            onLockCommitted(settlement, usedDirectInsert[0]);
             totalRecorded = true;
             lockMetrics.recordTotal(Path.LOCK, Outcome.LOCKED, totalStart);
             return result;
@@ -491,8 +492,11 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
         }
     }
 
-    private void onLockCommitted(CouponSettlement settlement) {
+    private void onLockCommitted(CouponSettlement settlement, boolean usedDirectInsert) {
         Runnable committed = () -> {
+            if (usedDirectInsert) {
+                recordDirectInsert();
+            }
             log.info("优惠券锁券成功 userId={} couponId={} orderId={} discount={} pay={}",
                     settlement.getUserId(), settlement.getUserCouponId(), settlement.getOrderId(),
                     settlement.getDiscountAmount(), settlement.getPayAmount());
