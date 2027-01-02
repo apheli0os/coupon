@@ -31,9 +31,8 @@ class PooledFeignClientConfigTest {
         runner.run(context -> {
             assertThat(context).hasNotFailed();
             Client client = context.getBean(Client.class);
-            assertThat(client).isInstanceOf(FeignBlockingLoadBalancerClient.class);
-            FeignBlockingLoadBalancerClient lbClient = (FeignBlockingLoadBalancerClient) client;
-            assertThat(lbClient.getDelegate()).isNotInstanceOf(JavaHttpFeignClient.class);
+            assertThat(client).isNotInstanceOf(JavaHttpFeignClient.class);
+            assertThat(client).isNotInstanceOf(FeignBlockingLoadBalancerClient.class);
             MeterRegistry meters = context.getBean(MeterRegistry.class);
             assertThat(meters.find("mall.internal.http.pooled_client.enabled").gauge()).isNull();
         });
