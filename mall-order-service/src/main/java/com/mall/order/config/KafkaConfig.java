@@ -338,10 +338,17 @@ public class KafkaConfig {
     @Bean("dlqKafkaListenerContainerFactory")
     public ConcurrentKafkaListenerContainerFactory<Object, Object> dlqKafkaListenerContainerFactory(
             ConsumerFactory<Object, Object> consumerFactory,
-            ConcurrentKafkaListenerContainerFactoryConfigurer configurer) {
+            ConcurrentKafkaListenerContainerFactoryConfigurer configurer,
+            @Value("${mall.order.kafka.dlq-concurrency:0}") int dlqConcurrency) {
+        if (dlqConcurrency < 0) {
+            throw new IllegalArgumentException("Kafka DLQ concurrency must be non-negative");
+        }
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         configurer.configure(factory, consumerFactory);
+        if (dlqConcurrency > 0) {
+            factory.setConcurrency(dlqConcurrency);
+        }
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.RECORD);
         DefaultErrorHandler errorHandler = new DefaultErrorHandler(
                 (record, ex) -> log.error("[DLQ-SKIP] DLQ 消息处理/反序列化异常，已跳过避免递归死信 topic={} partition={} offset={}",

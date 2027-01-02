@@ -111,6 +111,12 @@ Verify the enabled gauge and deferred request count on each clean stage. The cou
 
 Verify the fast-crypto gauges and direct verification counters on each clean stage. Compare per-service CPU, total CPU per confirmed payment, checkout P99, payment P99 and reconciliation across matched clean tiers. Remove the override to restore default behavior.
 
+## Kafka polling and idle consumer reduction
+
+`component-event-kafka-poll` and its `-reverse` variant keep `mall.checkout.fast-crypto=true` on both arms and compare default Kafka polling and idle consumer concurrency against a reduced-polling treatment: `mall.gateway.adaptive.kafka.skip-caught-up-offsets=true`, `mall.seckill.kafka-durable.skip-caught-up-lane-sync=true`, `mall.order.kafka.dlq-concurrency=1`, `mall.order.kafka.compatibility-workers=1`, `mall.seckill.kafka.cancel-concurrency=1`, and the 1 byte / 500 ms Redis wallet grant consumer fetch policy. Every active, compatibility, cancellation and dead-letter consumer group continues to cover all eight partitions.
+
+Verify the offset-skip and fence-lane-skip gauges and counters on each clean stage. Compare three-broker Kafka CPU, application CPU per confirmed payment, checkout P99, payment P99 and full accounting conservation across matched clean tiers. Remove the overrides to restore default behavior.
+
 ## Merchant posting fetch
 
 `component-event-merchant` and `component-event-merchant-reverse` vary only `mall.order.payment.merchant-fetch-wait-ms` between 0 and 64 in opposite orders. Zero inherits the original consumer settings. A positive override through 100 ms requires merged polls and a merchant batch limit above one. It requests at least 4 KiB per broker fetch until the broker wait expires. Scheduling and processing can add further delay. The bound applies to fetching, not the time to post.

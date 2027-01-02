@@ -727,4 +727,68 @@ class KafkaDurableFenceFollowerTest {
                 .tags("flow", "recovery", "stage", "fence_arbitrate_decide", "outcome", "error").timer().count());
         registry.close();
     }
+
+    @Test
+    void skipCaughtUpLaneSyncAvoidsRedundantPositionCallsAndAdvancesWhenNewRecordArrives() {
+        var registry = new SimpleMeterRegistry();
+        var round = new AtomicInteger();
+        var base = com.mall.common.seckill.KafkaDurablePartitioning.basePartition(41L, 4);
+        var p0 = Math.floorMod(base, 4);
+        var p1 = Math.floorMod(base + 1, 4);
+        var p2 = Math.floorMod(base + 2, 4);
+        var p3 = Math.floorMod(base + 3, 4);
+        var primary = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST) {
+            @Override
+            public Map<TopicPartition, Long> endOffsets(Collection<TopicPartition> partitions, Duration timeout) {
+                int current = round.incrementAndGet();
+                return Map.of(
+                        new TopicPartition(TOPIC, p0), 1L,
+                        new TopicPartition(TOPIC, p1), current == 1 ? 1L : 2L,
+                        new TopicPartition(TOPIC, p2), 0L,
+                        new TopicPartition(TOPIC, p3), 0L);
+            }
+        };
+        var positionCalls = new java.util.concurrent.ConcurrentHashMap<Integer, AtomicInteger>();
+        var lanes = new java.util.concurrent.ConcurrentHashMap<Integer, MockConsumer<String, SeckillOrderMessage>>();
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(3), primary, false, null, partition -> {
+            var count = positionCalls.computeIfAbsent(partition, ignored -> new AtomicInteger());
+            var consumer = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST) {
+                @Override
+                public long position(TopicPartition tp, Duration timeout) {
+                    count.incrementAndGet();
+                    return super.position(tp, timeout);
+                }
+            };
+            var tp = new TopicPartition(TOPIC, partition);
+            consumer.updateBeginningOffsets(Map.of(tp, 0L));
+            if (partition == p0) {
+                consumer.schedulePollTask(() -> consumer.addRecord(new ConsumerRecord<>(TOPIC, p0, 0L, "41",
+                        signed(41L, "o0", 4L, "k0", 1L, 1, 1, 10L))));
+            } else if (partition == p1) {
+                consumer.schedulePollTask(() -> consumer.addRecord(new ConsumerRecord<>(TOPIC, p1, 0L, "41",
+                        signed(41L, "o1", 5L, "k1", 1L, 2, 1, 11L))));
+            }
+            lanes.put(partition, consumer);
+            return consumer;
+        });
+        follower.configurePartitioning(4, 4);
+        follower.configureReadSharing(true, registry);
+        follower.configureLaneSync(true, registry);
+        assertEquals(1.0, registry.get("mall.seckill.kafka_durable.skip_caught_up_lane_sync").gauge().value());
+
+        assertEquals(11L, follower.syncAndGetMaxSeq(41L));
+        int p0CallsAfterRoundOne = positionCalls.get(p0).get();
+        lanes.get(p1).schedulePollTask(() -> lanes.get(p1).addRecord(new ConsumerRecord<>(TOPIC, p1, 1L, "41",
+                signed(41L, "o2", 9L, "k2", 1L, 6, 1, 20L))));
+
+        assertEquals(20L, follower.syncAndGetMaxSeq(41L));
+        assertEquals(p0CallsAfterRoundOne, positionCalls.get(p0).get());
+        assertEquals(1.0, registry.get("mall.seckill.kafka_durable.fence_lane_syncs_skipped").counter().count());
+
+        assertEquals(ArbitrationOutcome.WINNER,
+                follower.arbitrate(41L, "o0", 4L, "k0", 1L, 1, 1, p0, 0L, e -> false).outcome());
+        assertEquals(p0CallsAfterRoundOne, positionCalls.get(p0).get());
+        assertEquals(2.0, registry.get("mall.seckill.kafka_durable.fence_lane_syncs_skipped").counter().count());
+        registry.close();
+    }
 }

@@ -152,9 +152,16 @@ public class KafkaConfig {
     public ConcurrentKafkaListenerContainerFactory<Object, Object> kafkaDurableCancelListenerFactory(
             @Qualifier("kafkaDurableKafkaTemplate") KafkaTemplate<String, Object> publisher,
             ConsumerFactory<Object, Object> consumerFactory,
-            ConcurrentKafkaListenerContainerFactoryConfigurer configurer) {
+            ConcurrentKafkaListenerContainerFactoryConfigurer configurer,
+            @Value("${mall.seckill.kafka.cancel-concurrency:0}") int cancelConcurrency) {
+        if (cancelConcurrency < 0) {
+            throw new IllegalArgumentException("Kafka cancel concurrency must be non-negative");
+        }
         var factory = new ConcurrentKafkaListenerContainerFactory<Object, Object>();
         configurer.configure(factory, consumerFactory);
+        if (cancelConcurrency > 0) {
+            factory.setConcurrency(cancelConcurrency);
+        }
         factory.setBatchListener(false);
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.RECORD);
         var recoverer = new DeadLetterPublishingRecoverer(publisher,

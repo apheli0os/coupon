@@ -1,6 +1,7 @@
 package com.mall.gateway.filter;
 
 import io.micrometer.core.instrument.Clock;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.apache.kafka.clients.admin.Admin;
@@ -81,6 +82,8 @@ final class KafkaDeliveryMonitor {
     private final MeterRegistry metrics;
     private final Clock clock;
     private final BacklogAdmission.SalesPolicy salesPolicy;
+    private final boolean skipCaughtUpOffsets;
+    private final Counter offsetsSkipped;
     private final ExecutorService salesExecutor;
     private volatile Map<Lane, Progress> orderObservations = Map.of();
     private volatile TimedObservation salesObservation = TimedObservation.EMPTY;
@@ -88,6 +91,12 @@ final class KafkaDeliveryMonitor {
 
     KafkaDeliveryMonitor(Admin orderAdmin, Admin salesAdmin, String topic, String group, String created,
                          boolean peer, MeterRegistry metrics, BacklogAdmission.SalesPolicy salesPolicy) {
+        this(orderAdmin, salesAdmin, topic, group, created, peer, metrics, salesPolicy, false);
+    }
+
+    KafkaDeliveryMonitor(Admin orderAdmin, Admin salesAdmin, String topic, String group, String created,
+                         boolean peer, MeterRegistry metrics, BacklogAdmission.SalesPolicy salesPolicy,
+                         boolean skipCaughtUpOffsets) {
         this.orderAdmin = orderAdmin;
         this.salesAdmin = salesAdmin;
         this.topic = topic;
@@ -95,6 +104,10 @@ final class KafkaDeliveryMonitor {
         this.metrics = metrics;
         this.clock = metrics.config().clock();
         this.salesPolicy = salesPolicy;
+        this.skipCaughtUpOffsets = skipCaughtUpOffsets;
+        this.offsetsSkipped = metrics.counter("mall.gateway.delivery.offsets_skipped");
+        Gauge.builder("mall.gateway.delivery.skip_caught_up_offsets", this,
+                monitor -> monitor.skipCaughtUpOffsets ? 1 : 0).register(metrics);
         this.salesExecutor = salesPolicy == BacklogAdmission.SalesPolicy.OBSERVE
                 ? Executors.newSingleThreadExecutor(runnable -> {
                     Thread thread = new Thread(runnable, "kafka-sales-observer");
@@ -191,8 +204,11 @@ final class KafkaDeliveryMonitor {
         boolean covered = orders.covered() && (!enforceSales || sales.covered());
         boolean hardStop = !ready;
         if (!ready && covered && hardCutoff != null) {
-            var hard = new Tail(probe.tail().first(), probe.tail().end(),
-                    await(offsets(orderAdmin, probe.all(), OffsetSpec.forTimestamp(hardCutoff)), deadline));
+            Set<TopicPartition> hardTargets = skipCaughtUpOffsets ? probe.tail().first().keySet() : probe.all();
+            Map<TopicPartition, ListOffsetsResultInfo> hardFresh = hardTargets.isEmpty()
+                    ? Map.of()
+                    : await(offsets(orderAdmin, hardTargets, OffsetSpec.forTimestamp(hardCutoff)), deadline);
+            var hard = new Tail(probe.tail().first(), probe.tail().end(), hardFresh);
             hardStop = !withinLimit("order", probe.required(), probe.membership(), probe.positions(), hard)
                     || enforceSales && !withinLimit("sales", probe.required(), probe.membership(), probe.positions(), hard);
         }
@@ -264,10 +280,27 @@ final class KafkaDeliveryMonitor {
         if (positions.isEmpty()) {
             return new Probe(Map.copyOf(required), Set.copyOf(all), Map.of(), Map.of(), Tail.EMPTY, Map.of(), Set.copyOf(failed));
         }
-        var starts = offsets(client, all, OffsetSpec.earliest());
-        var ends = offsets(client, all, OffsetSpec.latest());
-        var threshold = offsets(client, all, OffsetSpec.forTimestamp(cutoff));
-        var tail = new Tail(await(starts, deadline), await(ends, deadline), await(threshold, deadline));
+        Tail tail;
+        if (skipCaughtUpOffsets) {
+            var ends = await(offsets(client, all, OffsetSpec.latest()), deadline);
+            var lagging = laggingPartitions(all, required, positions, ends);
+            int skipped = all.size() - lagging.size();
+            if (skipped > 0) {
+                offsetsSkipped.increment(skipped);
+            }
+            if (lagging.isEmpty()) {
+                tail = new Tail(Map.of(), ends, Map.of());
+            } else {
+                var starts = offsets(client, lagging, OffsetSpec.earliest());
+                var threshold = offsets(client, lagging, OffsetSpec.forTimestamp(cutoff));
+                tail = new Tail(await(starts, deadline), ends, await(threshold, deadline));
+            }
+        } else {
+            var starts = offsets(client, all, OffsetSpec.earliest());
+            var ends = offsets(client, all, OffsetSpec.latest());
+            var threshold = offsets(client, all, OffsetSpec.forTimestamp(cutoff));
+            tail = new Tail(await(starts, deadline), await(ends, deadline), await(threshold, deadline));
+        }
         var current = new HashMap<Lane, Progress>();
         positions.forEach((lane, offsets) -> current.put(lane,
                 inspect(required.get(lane.topic()), membership.get(lane), offsets, tail)));
@@ -319,11 +352,27 @@ final class KafkaDeliveryMonitor {
         var byPartition = new HashMap<Integer, Long>();
         boolean eligible = covered;
         for (var partition : partitions) {
-            long first = tail.first().get(partition).offset();
-            long end = tail.end().get(partition).offset();
+            var endInfo = tail.end().get(partition);
+            if (endInfo == null) {
+                return Progress.UNAVAILABLE;
+            }
+            long end = endInfo.offset();
             var offset = commits.get(partition);
+            var firstInfo = tail.first().get(partition);
+            var freshInfo = tail.fresh().get(partition);
+            if (skipCaughtUpOffsets && firstInfo == null && freshInfo == null) {
+                if (end < 0 || offset == null || offset.offset() != end) {
+                    return Progress.UNAVAILABLE;
+                }
+                byPartition.put(partition.partition(), 0L);
+                continue;
+            }
+            if (firstInfo == null || freshInfo == null) {
+                return Progress.UNAVAILABLE;
+            }
+            long first = firstInfo.offset();
             long next = offset == null ? first : offset.offset();
-            long fresh = tail.fresh().get(partition).offset();
+            long fresh = freshInfo.offset();
             if (first < 0 || next < first || next > end || fresh < -1 || fresh >= 0 && fresh < first) {
                 return Progress.UNAVAILABLE;
             }
@@ -333,6 +382,33 @@ final class KafkaDeliveryMonitor {
             eligible &= !KafkaBacklogGuard.isOverdue(next, end, fresh);
         }
         return new Progress(covered, eligible, lag, Map.copyOf(byPartition));
+    }
+
+    private static Set<TopicPartition> laggingPartitions(
+            Set<TopicPartition> all,
+            Map<String, Set<TopicPartition>> required,
+            Map<Lane, Map<TopicPartition, OffsetAndMetadata>> positions,
+            Map<TopicPartition, ListOffsetsResultInfo> ends) {
+        var lagging = new HashSet<TopicPartition>();
+        for (var partition : all) {
+            var endInfo = ends.get(partition);
+            if (endInfo == null || endInfo.offset() < 0) {
+                lagging.add(partition);
+                continue;
+            }
+            long end = endInfo.offset();
+            for (var entry : positions.entrySet()) {
+                if (!required.get(entry.getKey().topic()).contains(partition)) {
+                    continue;
+                }
+                var commit = entry.getValue().get(partition);
+                if (commit == null || commit.offset() != end) {
+                    lagging.add(partition);
+                    break;
+                }
+            }
+        }
+        return lagging;
     }
 
     private static Set<TopicPartition> partitions(TopicDescription description) {

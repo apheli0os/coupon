@@ -88,6 +88,13 @@ final class KafkaBacklogGuard {
                 configuredPolicy, hardAge, limitedQps, "enforce");
     }
 
+    KafkaBacklogGuard(String bootstrap, String topic, String group, Duration maxAge,
+                      Duration staleAfter, String mode, boolean peerEnabled, MeterRegistry metrics,
+                      String configuredPolicy, Duration hardAge, int limitedQps, String configuredSalesPolicy) {
+        this(bootstrap, topic, group, maxAge, staleAfter, mode, peerEnabled, metrics,
+                configuredPolicy, hardAge, limitedQps, configuredSalesPolicy, false);
+    }
+
     @Autowired
     KafkaBacklogGuard(
             @Value("${mall.gateway.adaptive.kafka.bootstrap-servers}") String bootstrap,
@@ -101,7 +108,8 @@ final class KafkaBacklogGuard {
             @Value("${mall.gateway.adaptive.kafka.policy:progressive}") String configuredPolicy,
             @Value("${mall.gateway.adaptive.kafka.hard-age:3s}") Duration hardAge,
             @Value("${mall.gateway.adaptive.kafka.limited-qps:50}") int limitedQps,
-            @Value("${mall.gateway.adaptive.kafka.sales-policy:enforce}") String configuredSalesPolicy) {
+            @Value("${mall.gateway.adaptive.kafka.sales-policy:enforce}") String configuredSalesPolicy,
+            @Value("${mall.gateway.adaptive.kafka.skip-caught-up-offsets:false}") boolean skipCaughtUpOffsets) {
         policy = BacklogAdmission.Mode.parse(configuredPolicy);
         salesPolicy = BacklogAdmission.SalesPolicy.parse(configuredSalesPolicy);
         hardAgeMillis = hardAge.toMillis();
@@ -148,7 +156,8 @@ final class KafkaBacklogGuard {
         this.salesAdmin = secondary;
         boolean durableCreation = sqlTopic || durable && !LEGACY_TOPIC.equals(this.topic);
         String created = durableCreation ? "seckill-created-v2" : "seckill-order-created-topic";
-        delivery = new KafkaDeliveryMonitor(admin, salesAdmin, this.topic, this.group, created, peerEnabled, metrics, salesPolicy);
+        delivery = new KafkaDeliveryMonitor(admin, salesAdmin, this.topic, this.group, created, peerEnabled, metrics,
+                salesPolicy, skipCaughtUpOffsets);
         String policyName = policy.name().toLowerCase(java.util.Locale.ROOT);
         Gauge.builder("mall.gateway.adaptive.kafka.policy", this, guard -> 1)
                 .tag("mode", policyName).register(metrics);

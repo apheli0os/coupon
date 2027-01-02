@@ -192,4 +192,17 @@ class KafkaDurableOffsetTest {
         verify(broker, never()).commitAsync(anyMap(), any());
         return commits;
     }
+
+    @Test
+    void dlqFactoryRespectsOptionalConcurrencyOverrideAndRejectsNegativeValues() {
+        runner.withPropertyValues("spring.kafka.listener.concurrency=8", "mall.order.kafka.dlq-concurrency=1")
+                .run(context -> {
+                    assertThat(context.getStartupFailure()).isNull();
+                    var factory = context.getBean("dlqKafkaListenerContainerFactory", ConcurrentKafkaListenerContainerFactory.class);
+                    assertEquals(1, factory.getConcurrency());
+                });
+        var config = new KafkaConfig();
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> config.dlqKafkaListenerContainerFactory(mock(), mock(), -1));
+    }
 }

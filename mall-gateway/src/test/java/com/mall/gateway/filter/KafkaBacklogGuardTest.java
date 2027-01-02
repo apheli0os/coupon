@@ -1029,4 +1029,75 @@ class KafkaBacklogGuardTest {
         });
         when(admin.listConsumerGroupOffsets(group)).thenReturn(offsets);
     }
+
+    @Test
+    void skipCaughtUpOffsetsAvoidsEarliestAndTimestampQueriesWhenCaughtUpAndQueriesOnlyLaggingPartitions() {
+        broker(SQL, ORDERS);
+        committed.set(10);
+        confirmed.set(10);
+        var earliestCalls = new AtomicInteger();
+        var latestCalls = new AtomicInteger();
+        var timestampCalls = new AtomicInteger();
+        var queriedEarliest = new java.util.ArrayList<Set<TopicPartition>>();
+        var queriedTimestamps = new java.util.ArrayList<Set<TopicPartition>>();
+        when(admin.listOffsets(anyMap())).thenAnswer(call -> {
+            Map<TopicPartition, OffsetSpec> request = call.getArgument(0);
+            var spec = request.values().iterator().next();
+            boolean timestampRead = spec instanceof OffsetSpec.TimestampSpec;
+            boolean hardRead = timestampRead && previousTimestampRead;
+            previousTimestampRead = timestampRead;
+            if (spec instanceof OffsetSpec.EarliestSpec) {
+                earliestCalls.incrementAndGet();
+                queriedEarliest.add(Set.copyOf(request.keySet()));
+            } else if (spec instanceof OffsetSpec.LatestSpec) {
+                latestCalls.incrementAndGet();
+            } else if (timestampRead) {
+                timestampCalls.incrementAndGet();
+                queriedTimestamps.add(Set.copyOf(request.keySet()));
+            }
+            var results = new HashMap<TopicPartition, KafkaFuture<ListOffsetsResultInfo>>();
+            request.forEach((partition, requested) -> {
+                long offset = requested instanceof OffsetSpec.EarliestSpec ? 3
+                        : requested instanceof OffsetSpec.LatestSpec ? 10 : 8;
+                if (hardRead) {
+                    offset = hardBoundary;
+                }
+                results.put(partition, KafkaFuture.completedFuture(new ListOffsetsResultInfo(offset, 0, Optional.empty())));
+            });
+            return new ListOffsetsResult(results);
+        });
+        KafkaBacklogGuard guard;
+        try (var factory = mockStatic(Admin.class)) {
+            factory.when(() -> Admin.create(anyMap())).thenReturn(admin);
+            guard = new KafkaBacklogGuard("localhost:1", SQL, ORDERS, Duration.ofMillis(750), Duration.ofSeconds(10),
+                    "sql-durable", false, metrics, "progressive", Duration.ofSeconds(3), 50, "enforce", true);
+        }
+        assertEquals(1.0, metrics.get("mall.gateway.delivery.skip_caught_up_offsets").gauge().value());
+        refreshThreeTimes(guard);
+        assertTrue(guard.admitting());
+        assertEquals(0, earliestCalls.get());
+        assertEquals(0, timestampCalls.get());
+        assertEquals(3, latestCalls.get());
+        assertEquals(9.0, metrics.get("mall.gateway.delivery.offsets_skipped").counter().count());
+
+        committed.set(6);
+        hardBoundary = 3;
+        guard.refresh();
+        assertTrue(guard.admitting());
+        assertEquals(4, metrics.get("mall.gateway.adaptive.kafka.lag").gauge().value());
+        assertEquals(1, earliestCalls.get());
+        assertEquals(2, timestampCalls.get());
+        assertEquals(List.of(Set.of(new TopicPartition(SQL, 0))), queriedEarliest);
+        assertEquals(List.of(Set.of(new TopicPartition(SQL, 0)), Set.of(new TopicPartition(SQL, 0))), queriedTimestamps);
+        assertEquals(11.0, metrics.get("mall.gateway.delivery.offsets_skipped").counter().count());
+
+        committed.set(-1);
+        guard.refresh();
+        assertEquals(7, metrics.get("mall.gateway.adaptive.kafka.lag").gauge().value());
+        committed.set(11);
+        guard.refresh();
+        assertFalse(guard.admitting());
+        assertEquals(-1, metrics.get("mall.gateway.adaptive.kafka.lag").gauge().value());
+        guard.close();
+    }
 }

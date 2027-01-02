@@ -118,4 +118,14 @@ EntryCountMatchesCommit == (entryBatches > 0) = acknowledged /\ soldCount = Card
 FailedBatchNotConfirmed == [][batchOutcome' = "failed" => UNCHANGED <<contributions, acknowledged, soldCount, entryBatches>>]_vars
 ReplayPreservesBusinessEffect == [][acknowledged => UNCHANGED <<contributions, acknowledged, soldCount>>]_vars
 NoEarlyReopen == [][(~fresh /\ fresh') => streak' <= 1]_vars
+OffsetRange == 0..3
+Overdue(next, end, freshOffset, noFresh) == next < end /\ (noFresh \/ next < freshOffset)
+CaughtUpOffsetSkipPreservesReadiness ==
+    \A earliest \in OffsetRange :
+        \A end \in earliest..3 :
+            \A freshOffset \in earliest..3 :
+                \A noFresh \in BOOLEAN :
+                    /\ end >= earliest
+                    /\ end - end = 0
+                    /\ ~Overdue(end, end, freshOffset, noFresh)
 ====

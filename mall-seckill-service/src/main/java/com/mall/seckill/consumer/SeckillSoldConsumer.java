@@ -99,7 +99,9 @@ public class SeckillSoldConsumer {
     }
 
     @KafkaListener(topics = {CommonConstant.MQ_TOPIC_SECKILL_CANCEL, CommonConstant.MQ_TOPIC_DURABLE_CANCEL},
-            groupId = "seckill-cancel-counter-group", containerFactory = "soldBatchListenerFactory")
+            groupId = "seckill-cancel-counter-group",
+            concurrency = "${mall.seckill.kafka.cancel-concurrency:${spring.kafka.listener.concurrency:4}}",
+            containerFactory = "soldBatchListenerFactory")
     public void onCancelBatch(List<SeckillOrderMessage> messages) {
         apply(messages, true);
     }

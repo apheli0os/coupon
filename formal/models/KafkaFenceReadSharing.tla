@@ -102,4 +102,9 @@ InvalidOrExpiredCannotPublish ==
 SharedRepliesCoverEveryLane ==
     \A i \in Tickets : answers[i] # Watermarks =>
         \A p \in Partitions : answers[i][p] > 0 /\ answers[i][p] = observed[i][p] + 1
+SyncedOffsetSkipPreservesFreshness ==
+    \A i \in Tickets :
+        \A p \in Partitions :
+            (answers[i] # Watermarks /\ observed[i][p] >= requestedAt[i][p]) =>
+                answers[i][p] >= requestedAt[i][p] + 1
 ====

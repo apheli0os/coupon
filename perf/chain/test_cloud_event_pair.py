@@ -189,6 +189,10 @@ class EventComparisonTest(unittest.TestCase):
                     t.data['combine_trace'] = arm == 'headers'
                 if suite in pair.CRYPTO_PAIRS:
                     t.data['fast_crypto'] = arm == 'crypto'
+                if suite in pair.KAFKA_POLL_PAIRS:
+                    t.data['fast_crypto'] = True
+                    t.data['kafka_poll_opt'] = arm == 'kafkapoll'
+                    t.data['compatibility_workers'] = 1 if arm == 'kafkapoll' else 8
                 with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
                     order = t.service_options('order', 'order', 23183)
                     gateway = t.service_options('gateway', 'gateway', 23180)
@@ -197,8 +201,10 @@ class EventComparisonTest(unittest.TestCase):
                 expected_order = cloud_background.settings(True)
                 if suite in pair.MERCHANT_PAIRS:
                     expected_order.append('--mall.order.payment.merchant-fetch-wait-ms=' + ('64' if arm == 'merchant' else '0'))
-                if suite in pair.COMPAT_PAIRS:
-                    expected_order.append('--mall.order.kafka.compatibility-workers=' + ('1' if arm == 'compact' else '8'))
+                if suite in (*pair.COMPAT_PAIRS, *pair.KAFKA_POLL_PAIRS):
+                    expected_order.append('--mall.order.kafka.compatibility-workers=' + ('1' if arm in ('compact', 'kafkapoll') else '8'))
+                if suite in pair.KAFKA_POLL_PAIRS and arm == 'kafkapoll':
+                    expected_order.append('--mall.order.kafka.dlq-concurrency=1')
                 if suite in pair.ASSIST_PAIRS:
                     flag = str(arm == 'assist').lower()
                     expected_order.extend(['--mall.order.payment.capture-batches=' + flag,
@@ -212,6 +218,8 @@ class EventComparisonTest(unittest.TestCase):
                                            f'--mall.order.kafka-durable.group-offsets={offset}'])
                 if suite in pair.CRYPTO_PAIRS:
                     expected_order.append('--mall.checkout.fast-crypto=' + str(arm == 'crypto').lower())
+                if suite in pair.KAFKA_POLL_PAIRS:
+                    expected_order.append('--mall.checkout.fast-crypto=true')
                 self.assertEqual(expected_order, order[:-1])
                 self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm == 'reuse').lower(), order[-1])
                 expected_flags = ['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()]
@@ -219,6 +227,9 @@ class EventComparisonTest(unittest.TestCase):
                     expected_flags.insert(0, '--mall.gateway.payment-priority.hold-recovery=' + str(arm == 'hold').lower())
                 if suite in pair.HEADER_PAIRS:
                     expected_flags.insert(0, '--mall.gateway.combine-trace-headers=' + str(arm == 'headers').lower())
+                if suite in pair.KAFKA_POLL_PAIRS:
+                    expected_flags.insert(0, '--mall.checkout.fast-crypto=true')
+                    expected_flags.insert(0, '--mall.gateway.adaptive.kafka.skip-caught-up-offsets=' + str(arm == 'kafkapoll').lower())
                 if suite in pair.CRYPTO_PAIRS:
                     expected_flags.insert(0, '--mall.checkout.fast-crypto=' + str(arm == 'crypto').lower())
                 self.assertEqual(expected_flags, gateway)
@@ -661,3 +672,35 @@ class EventComparisonTest(unittest.TestCase):
             end_obs.assert_called_once_with(t.name, 300)
             self.assertEqual((end, True), (t.data['end_offsets'], t.data['passed']))
             self.assertTrue(t.data['reconciled'])
+
+    def test_kafka_poll_pair_options_and_verification(self):
+        first, reverse = pair.KAFKA_POLL_PAIRS
+        self.assertEqual(('baseline', 'kafkapoll'), pair.PROFILES[first])
+        self.assertEqual(('kafkapoll', 'baseline'), pair.PROFILES[reverse])
+        for suite in pair.KAFKA_POLL_PAIRS:
+            for arm in pair.PROFILES[suite]:
+                def init(trial, stack):
+                    trial.data = {}
+                with patch.object(pair.WalletCapacityCheckout, '__init__', init):
+                    trial = pair.EventTrial(None, arm, suite)
+                enabled = arm == 'kafkapoll'
+                self.assertTrue(trial.data['fast_crypto'])
+                self.assertEqual(enabled, trial.data['kafka_poll_opt'])
+                self.assertEqual(1 if enabled else 8, trial.data['compatibility_workers'])
+                with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
+                    seckill = trial.service_options('seckill', 'seckill', 23182)
+                    coupon = trial.service_options('coupon', 'coupon', 23181)
+                expected_seckill = ['--mall.seckill.kafka-durable.skip-caught-up-lane-sync=' + str(enabled).lower()]
+                if enabled:
+                    expected_seckill.append('--mall.seckill.kafka.cancel-concurrency=1')
+                expected_seckill.append('--mall.checkout.fast-crypto=true')
+                self.assertEqual(expected_seckill, seckill)
+                self.assertEqual(pair.coupon_fetch_flags(enabled, wallet=True) + ['--mall.checkout.fast-crypto=true'], coupon)
+        pair.verify_kafka_poll(dict(delta=dict(gateway_offsets_skipped=12, fence_lane_syncs_skipped=45)), True)
+        pair.verify_kafka_poll(dict(delta=dict(gateway_offsets_skipped=0, fence_lane_syncs_skipped=0)), False)
+        for bad in (dict(gateway_offsets_skipped=0, fence_lane_syncs_skipped=5),
+                    dict(gateway_offsets_skipped=5, fence_lane_syncs_skipped=0)):
+            with self.assertRaises(RuntimeError):
+                pair.verify_kafka_poll(dict(delta=bad), True)
+        with self.assertRaises(RuntimeError):
+            pair.verify_kafka_poll(dict(delta=dict(gateway_offsets_skipped=1, fence_lane_syncs_skipped=0)), False)
