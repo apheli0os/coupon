@@ -39,9 +39,12 @@ Commit == /\ Pending = {} /\ (persisted \/ ledger = 1)
 Repair == /\ persisted /\ evidence = "conflict" /\ evidence' = "ok"
           /\ UNCHANGED <<ledger,persisted,offset,adjacent,due>>
 DeliveryStep == QuarantineFailure \/ ReplayUnconfirmedPoll \/ RejectQueue \/ Send \/ Retry \/ Post \/ ReplayLockedBatch \/ Isolate \/ NextRow \/ Commit \/ Repair
-ReceivePoll == fetching /\ ~fetching' /\ UNCHANGED delivery
-Next == ReceivePoll \/ (~fetching /\ UNCHANGED fetching /\ DeliveryStep)
-Spec == Init /\ [][Next]_vars /\ WF_vars(ReceivePoll) /\ WF_vars(Post) /\ WF_vars(Isolate) /\ WF_vars(NextRow) /\ WF_vars(Commit)
+ReceivePoll == fetching /\ fetching' = FALSE /\ UNCHANGED delivery
+AfterReceive(action) == ~fetching /\ UNCHANGED fetching /\ action
+Next == ReceivePoll \/ AfterReceive(DeliveryStep)
+Spec == Init /\ [][Next]_vars /\ WF_vars(ReceivePoll)
+        /\ WF_vars(AfterReceive(Post)) /\ WF_vars(AfterReceive(Isolate))
+        /\ WF_vars(AfterReceive(NextRow)) /\ WF_vars(AfterReceive(Commit))
 NoCommitWhileFetching == fetching => offset = {} /\ ledger = 0 /\ ~persisted /\ Pending = Neighbours
 EvidenceRequired == offset # {} => Pending = {} /\ (persisted \/ ledger = 1)
 AtMostOnePosting == \A i \in Neighbours : adjacent[i] \in 0..1
