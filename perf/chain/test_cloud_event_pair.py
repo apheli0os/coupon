@@ -282,22 +282,31 @@ class EventComparisonTest(unittest.TestCase):
         for i in range(8):
             delta['consumer_current_fetch_' + str(i)] = 10
             delta['durable_commits_' + str(i)] = int(i == 0)
-            delta['durable_records_' + str(i)] = 4 if i == 0 else 0
+        records = {str(i): 4 if i == 0 else 0 for i in range(8)}
         row = dict(delta=delta, final_counts=dict(orders=4), planned=4, verified_payments=4,
-                   timers=dict(order={'mall_order_kafka_durable_listener_to_commit': dict(count=4, mean_ms=9.5),
+                   consumer_record_samples=[dict.fromkeys(records, 0), records],
+                   timers=dict(order={'mall_order_kafka_durable_record_to_listener:create': dict(count=4),
+                                      'mall_order_kafka_durable_listener_to_commit': dict(count=4, mean_ms=9.5),
                                       'mall_order_db_connection_commit:create:ok': dict(count=2)}),
                    sql_statements={'mall_order:INSERT:seckill_order': dict(count=2)})
         values = pair.creation_cost(row, complete=True)
         self.assertEqual((4, 2, 2, 1, 3), tuple(values[key] for key in
                          ('created', 'listener_calls', 'commits', 'offset_commits', 'batched')))
         self.assertIsNone(values['commit_ns'])
-        for bad in (dict(durable_batched_orders=5), dict(durable_commits_1=-1), dict(durable_records_0=2),
+        self.assertEqual(4, values['fetched'])
+        self.assertEqual(4, values['received'])
+        for bad in (dict(durable_batched_orders=5), dict(durable_commits_1=-1),
                     dict(durable_listener_full=1), dict(durable_commit_ns_1=20)):
             with self.assertRaises(RuntimeError):
                 pair.creation_cost(row | dict(delta=delta | bad), complete=True)
-        del delta['durable_records_7']
+        records['0'] = 2
         with self.assertRaises(RuntimeError):
-            pair.creation_cost(row)
+            pair.creation_cost(row, complete=True)
+        del records['0']
+        self.assertIsNone(pair.creation_cost(row, complete=True)['fetched'])
+        del row['timers']['order']['mall_order_kafka_durable_record_to_listener:create']
+        with self.assertRaises(RuntimeError):
+            pair.creation_cost(row, complete=True)
 
     def test_only_broker_compilation_changes_and_all_three_processes_are_verified(self):
         flags = pair.lab.compilation_flags('smoke')

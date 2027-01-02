@@ -352,22 +352,28 @@ def creation_cost(row, complete=False):
         return sum(samples.values())
 
     sizes = {size: delta['durable_listener_' + size] for size in ('one', 'small', 'medium', 'full', 'large')}
-    records = total('durable_records_')
+    start, end = row['consumer_record_samples']
+    require(start.keys() <= clients and end.keys() <= clients
+            and all(end[k] >= start[k] for k in start.keys() & end.keys()), 'Invalid fetch counter sample')
+    observed = sum(end.values()) - sum(start.values()) if start.keys() == end.keys() == clients else None
     offsets = total('durable_commits_')
     rows = delta['durable_batched_orders']
     batches = delta['durable_created_batches']
     orders = row['final_counts']['orders']
     timing = row['timers']['order']
+    timestamps = [timing.get('mall_order_kafka_durable_record_to_listener:' + clock, {}) for clock in ('create', 'append')]
+    records = sum(t.get('count', 0) for t in timestamps)
     transactions = timing.get('mall_order_db_connection_commit:create:ok', {}).get('count', 0)
     inserts = row['sql_statements'].get('mall_order:INSERT:seckill_order', {}).get('count', 0)
     latency = timing.get('mall_order_kafka_durable_listener_to_commit', {})
     if complete:
         minimum = sum(sizes[k] * size for k, size in zip(sizes, (1, 2, 5, 16, 17)))
         require(orders == row['verified_payments'] == row['planned'] and records >= orders > 0
+                and (observed is None or observed >= orders)
                 and 0 < minimum <= records and offsets > 0 and transactions >= inserts > 0
                 and 2 * batches <= rows <= min(16 * batches, orders)
                 and latency.get('count') == orders, 'Incomplete durable order creation sample')
-    return dict(listener_calls=sum(sizes.values()), sizes=sizes, fetched=records, created=orders,
+    return dict(listener_calls=sum(sizes.values()), sizes=sizes, received=records, fetched=observed, created=orders,
                 commits=transactions, inserts=inserts, batches=batches, batched=rows,
                 offset_commits=offsets, commit_ns=total('durable_commit_ns_', optional=True),
                 fallback=delta['durable_segment_fallbacks'], deadlocks=delta['durable_batch_deadlock_retries'],
@@ -509,6 +515,7 @@ class EventTrial(WalletCapacityCheckout):
             self.data['compatibility_workers'] = 1 if profile == 'compact' else 8
         if suite in ORDER_PAIRS:
             self.data['create_settings'] = order_settings(profile)
+            self.record_samples = []
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -617,7 +624,8 @@ class EventTrial(WalletCapacityCheckout):
     def observed_order_counters(self, payload):
         values = super().observed_order_counters(payload)
         if self.experiment in ORDER_PAIRS:
-            values.update(cloud_background.durable_counters(payload, **self.data['create_settings']))
+            values.update(cloud_background.durable_counters(payload, **self.data['create_settings'],
+                                                            record_samples=self.record_samples))
         if self.experiment in ASSIST_PAIRS:
             enabled = self.data['assist_enabled']
             require(lab.value(payload, 'mall_order_payment_capture_assist_enabled') == int(enabled)
@@ -734,7 +742,12 @@ class EventTrial(WalletCapacityCheckout):
     def measure(self, index, kind, rate, seconds):
         if self.idle_pair:
             self.fetch_times.clear()
+        if self.experiment in ORDER_PAIRS:
+            self.record_samples.clear()
         row = super().measure(index, kind, rate, seconds)
+        if self.experiment in ORDER_PAIRS:
+            require(len(self.record_samples) == 2, 'Missing order consumer boundaries')
+            row['consumer_record_samples'] = list(self.record_samples)
         if self.experiment in ASSIST_PAIRS:
             row['assist_trial'] = True
         row['batch_enabled'] = self.enabled

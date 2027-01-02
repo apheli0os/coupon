@@ -178,6 +178,13 @@ class BackgroundTests(unittest.TestCase):
                        and background.GROUP + '-8"' in line)
         rec_line = next(line for line in lines if line.startswith('kafka_consumer_fetch_manager_records_consumed_total{')
                         and background.GROUP + '-1"' in line and 'topic="' not in line)
+        samples = []
+        readings = background.durable_counters(raw.replace(rec_line + '\n', '', 1), 80, True, samples)
+        self.assertFalse(any(k.startswith('durable_records_') for k in readings))
+        self.assertEqual(set(samples[0]), {str(i) for i in range(2, 9)})
+        self.assertNotIn('1', samples[0])
+        with self.assertRaises(RuntimeError):
+            background.durable_counters(raw + '\n' + rec_line, 80, True, [])
         commit_line = next(line for line in lines if line.startswith('kafka_consumer_coordinator_commit_total{')
                            and background.GROUP + '-1"' in line)
         bad_payloads = (

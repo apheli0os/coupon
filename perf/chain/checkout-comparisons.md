@@ -79,6 +79,8 @@ Run `component-event-order-fetch` and its `-reverse` counterpart to compare the 
 
 Inspect `creation_cost` for actual records fetched, listener sizes, successful batched rows, JDBC commits in the creation path and Kafka offset commit calls. These counts can differ. Compare time to listener, listener to order commit, buyer readiness, paid throughput and P99 at common passing rates. Offset counts come from deltas around each stage, so a commit can cross a sampling boundary. Verify `group_positions` against all eight final log ends. An uncommitted partition is only acceptable when its log is empty. This checks a clean drain. Restart replay requires separate fault evidence.
 
+Count listener arrivals from the application's per-record timers. Validate those independently against order creation commits and final orders. The Kafka exporter may omit some unlabelled-by-topic consumer series after startup. Keep both boundary snapshots. Report a fetched count only when all eight assigned clients have valid totals at both boundaries. Never treat an absent counter as zero or add topic counters to client totals.
+
 ## Kafka broker compiler cost
 
 Run `component-event-broker` and `component-event-broker-reverse` to compare normal Kafka compilation with C1 on all three brokers. Each run uses one hosted machine with isolated stacks in opposite orders across the two runs. Only the broker JVM compiler flags change. Replication, acknowledgements, protected live checkout, application compiler flags and reconciliation stay fixed. Omit these experimental overrides to restore the normal Kafka configuration.

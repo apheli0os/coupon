@@ -142,7 +142,7 @@ def _scalar_metric(lines, name):
     return found
 
 
-def _client_series(lines, metric, client, ids, required):
+def _client_series(lines, metric, client, ids, required, partial=False):
     values = {}
     for line in lines:
         if line.startswith(metric + ' '):
@@ -164,12 +164,12 @@ def _client_series(lines, metric, client, ids, required):
         cid = match[1]
         require(cid in ids and cid not in values, 'Unexpected or duplicate consumer metric: ' + metric)
         values[cid] = _parse_int(tokens[0], 'Invalid consumer metric: ' + metric)
-    if required or values:
+    if not partial and (required or values):
         require(values.keys() == ids, 'Missing durable consumer metric: ' + metric)
     return values
 
 
-def durable_counters(payload, wait_ms, group_offsets):
+def durable_counters(payload, wait_ms, group_offsets, record_samples=None):
     require(isinstance(payload, str), 'Invalid metrics payload')
     require(type(wait_ms) is int and wait_ms in (0, 80), 'Invalid durable fetch wait setting')
     require(isinstance(group_offsets, (bool, int)) and int(group_offsets) in (0, 1),
@@ -217,11 +217,15 @@ def durable_counters(payload, wait_ms, group_offsets):
     for key, name in DURABLE_COUNTERS:
         result['durable_' + key] = _scalar_metric(lines, name)
     commits = _client_series(lines, 'kafka_consumer_coordinator_commit_total', client, ids, True)
-    records = _client_series(lines, 'kafka_consumer_fetch_manager_records_consumed_total', client, ids, True)
+    records = _client_series(lines, 'kafka_consumer_fetch_manager_records_consumed_total', client, ids, True,
+                             partial=record_samples is not None)
+    if record_samples is not None:
+        record_samples.append(records)
     commit_ns = _client_series(lines, 'kafka_consumer_commit_sync_time_ns_total', client, ids, False)
     for cid in sorted(ids, key=int):
         result['durable_commits_' + cid] = commits[cid]
-        result['durable_records_' + cid] = records[cid]
+        if record_samples is None:
+            result['durable_records_' + cid] = records[cid]
         if commit_ns:
             result['durable_commit_ns_' + cid] = commit_ns[cid]
     return result
