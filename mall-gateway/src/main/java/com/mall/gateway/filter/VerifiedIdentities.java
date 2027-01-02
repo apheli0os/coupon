@@ -27,6 +27,7 @@ import java.util.function.LongSupplier;
 final class VerifiedIdentities {
     private static final String METRIC = "mall.gateway.identity.cache.";
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
     private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
     private static final ThreadLocal<MessageDigest> SHA_256 = ThreadLocal.withInitial(() -> {
         try {
@@ -152,8 +153,8 @@ final class VerifiedIdentities {
                 return null;
             }
             byte[] signingInput = asciiBytes(raw, dot2);
-            byte[] expected = mac.doFinal(signingInput);
-            byte[] actual = URL_DECODER.decode(raw.substring(dot2 + 1));
+            byte[] expected = URL_ENCODER.encode(mac.doFinal(signingInput));
+            byte[] actual = raw.substring(dot2 + 1).getBytes(StandardCharsets.US_ASCII);
             if (actual.length != expected.length || !MessageDigest.isEqual(expected, actual)) {
                 return null;
             }
