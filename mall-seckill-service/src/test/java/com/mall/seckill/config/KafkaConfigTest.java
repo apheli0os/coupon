@@ -78,9 +78,11 @@ class KafkaConfigTest {
                         "mall.seckill.kafka.cancel-concurrency=1")
                 .run(context -> {
                     assertNull(context.getStartupFailure());
-                    var factory = context.getBean("kafkaDurableCancelListenerFactory",
-                            org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory.class);
-                    assertEquals(1, factory.createContainer("cancel-topic").getConcurrency());
+                    var factory = (org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory<?, ?>) context
+                            .getBean("kafkaDurableCancelListenerFactory");
+                    var container = (org.springframework.kafka.listener.ConcurrentMessageListenerContainer<?, ?>) factory
+                            .createContainer("cancel-topic");
+                    assertEquals(1, container.getConcurrency());
                 });
         var config = new KafkaConfig();
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
