@@ -14,7 +14,7 @@ from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
     ACK_PAIR, ASSIST_PAIRS, BROKER_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS,
-    EVENT_PAIR, FETCH_PAIRS,
+    EVENT_PAIR, FETCH_PAIRS, HEADER_PAIRS,
     HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, MERCHANT_PAIRS, ORDER_FETCH, ORDER_OFFSET, ORDER_PAIRS,
     ORDER_CODEC, ORDER_WIDTH, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
@@ -59,6 +59,8 @@ PROFILES = {
     MERCHANT_PAIRS[1]: ('merchant', 'baseline'),
     ORDER_CODEC[0]: ('baseline', 'uncompressed'),
     ORDER_CODEC[1]: ('uncompressed', 'baseline'),
+    HEADER_PAIRS[0]: ('baseline', 'headers'),
+    HEADER_PAIRS[1]: ('headers', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -281,6 +283,9 @@ def validate_arms(control, trial):
     if suite in ORDER_CODEC:
         for arm, codec in ((control, 'lz4'), (trial, 'none')):
             verify_order_segments(arm, codec)
+    if suite in HEADER_PAIRS:
+        require(control.get('combine_trace') is False and trial.get('combine_trace') is True,
+                'Unexpected gateway header settings')
     if suite in MERCHANT_PAIRS:
         for arm, wait in ((control, 0), (trial, 64)):
             require(arm.get('merchant_wait_ms') == wait and arm.get('merge_merchant_poll') is True
@@ -421,6 +426,13 @@ def creation_cost(row, complete=False):
                 create_ms=latency.get('mean_ms'))
 
 
+def verify_trace_rewrites(row, enabled):
+    calls = sum(row['requests'].values())
+    observed = row['delta']['trace_deferred']
+    require(calls > 0 and (observed >= calls if enabled else observed == 0),
+            'Unexpected number of gateway requests sharing header rewrites')
+
+
 def merchant_cost(row, complete=False):
     delta, timers = row['delta'], row['timers']['order']
     polls, merged, records = (delta[k] for k in ('poll_calls', 'poll_merged', 'poll_records'))
@@ -473,6 +485,8 @@ def paired_rates(control, trial):
                 require(row.get('creation_cost') == creation_cost(row, complete=True), 'Changed order creation evidence')
             if data['experiment'] in MERCHANT_PAIRS:
                 require(row.get('merchant_cost') == merchant_cost(row, complete=True), 'Changed merchant evidence')
+            if data['experiment'] in HEADER_PAIRS:
+                verify_trace_rewrites(row, data['combine_trace'])
             if data['experiment'] in ASSIST_PAIRS:
                 require(row.get('live_capture') == live_capture(row, data['assist_enabled']), 'Invalid live capture evidence')
             if data['experiment'] in INDEX_PAIRS:
@@ -580,6 +594,8 @@ class EventTrial(WalletCapacityCheckout):
             self.data['merchant_wait_ms'] = 64 if profile == 'merchant' else 0
         if suite in ORDER_CODEC:
             self.data['order_codec'] = 'none' if profile == 'uncompressed' else 'lz4'
+        if suite in HEADER_PAIRS:
+            self.data['combine_trace'] = profile == 'headers'
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -642,6 +658,8 @@ class EventTrial(WalletCapacityCheckout):
                 options.append('--mall.coupon.redis-wallet.omit-unused-index-eviction=' + str(self.data['omit_eviction']).lower())
         if self.experiment in HOLD_PAIRS and service == 'gateway':
             options.append('--mall.gateway.payment-priority.hold-recovery=' + str(self.data['hold_recovery']).lower())
+        if self.experiment in HEADER_PAIRS and service == 'gateway':
+            options.append('--mall.gateway.combine-trace-headers=' + str(self.data['combine_trace']).lower())
         if self.experiment in OBSERVED_PAIRS:
             if service == 'order':
                 options.append('--mall.order.outbox-reuse-created-ack=' + str(self.data['reuse_created']).lower())
@@ -724,6 +742,10 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_gateway_counters(self, payload):
         values = super().observed_gateway_counters(payload)
+        if self.experiment in HEADER_PAIRS:
+            require(lab.value(payload, 'mall_gateway_trace_combined_enabled') == int(self.data['combine_trace']),
+                    'Unexpected gateway trace header behavior')
+            values['trace_deferred'] = counter(payload, 'mall_gateway_trace_combined_deferred')
         if self.experiment in SUBMIT_PAIRS:
             values['attested'] = counter(payload, 'mall_gateway_payment_attested')
         if self.experiment in HOLD_PAIRS:

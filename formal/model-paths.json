@@ -690,6 +690,9 @@
       "VerifiedRouteQuota",
       "GatewayRouteQuota"
     ],
+    "filter/TraceIdGlobalFilter.java": [
+      "VerifiedGatewayIdentity"
+    ],
     "filter/AuthGlobalFilter.java": [
       "VerifiedRouteQuota",
       "VerifiedGatewayIdentity"

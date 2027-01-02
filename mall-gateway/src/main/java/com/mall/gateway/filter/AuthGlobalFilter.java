@@ -119,6 +119,7 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
                         headers.remove(USER_ROLE_HEADER);
                         headers.remove(INTERNAL_AUTH_HEADER);
                         headers.remove(GatewayAuthSigner.HEADER);
+                        TraceIdGlobalFilter.applyDeferredTraceHeaders(headers, exchange);
                     }))
                     .build();
             return chain.filter(cleaned);
@@ -187,6 +188,7 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
                     if (attestation != null) {
                         headers.set(GatewayAuthSigner.HEADER, attestation);
                     }
+                    TraceIdGlobalFilter.applyDeferredTraceHeaders(headers, exchange);
                 }))
                 .build();
         return chain.filter(mutated);

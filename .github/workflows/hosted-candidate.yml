@@ -116,7 +116,7 @@ jobs:
         run: |
           bash scripts/verified-tla.sh "$RUNNER_TEMP/tla2tools.jar"
           cd formal/models
-          for model in OrderRelayFairScan CouponRedisWallet CouponDirectWallet CouponExpedite CouponIssueCommit CouponDeliverySignals OptionalCouponCheckout CouponClaimClient ActivityTemplateLifecycle CouponTemplateBuckets WalletEmptyRead CouponIssueScheduling KafkaDurableClose SharedSkuInventory LocalChannelPayment OrderCommitChunks OrderCreationSignal PaymentPriority DeliveryCoverage ProgressiveBacklog AdaptiveFeedback VerifiedGatewayIdentity SubmitRelease; do
+          for model in OrderRelayFairScan CouponRedisWallet CouponDirectWallet CouponExpedite CouponIssueCommit CouponDeliverySignals OptionalCouponCheckout CouponClaimClient ActivityTemplateLifecycle CouponTemplateBuckets WalletEmptyRead CouponIssueScheduling KafkaDurableClose SharedSkuInventory LocalChannelPayment OrderCommitChunks OrderCreationSignal PaymentPriority DeliveryCoverage ProgressiveBacklog AdaptiveFeedback VerifiedGatewayIdentity VerifiedRouteQuota SubmitRelease; do
             echo "Verifying $model"
             java -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC -workers 2 -cleanup -metadir "$RUNNER_TEMP/$model" -config "$model.cfg" "$model.tla"
           done

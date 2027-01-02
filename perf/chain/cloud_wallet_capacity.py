@@ -36,8 +36,9 @@ ORDER_WIDTH = ('component-event-order-one', 'component-event-order-one-reverse')
 ORDER_CODEC = ('component-event-order-codec', 'component-event-order-codec-reverse')
 ORDER_PAIRS = (*ORDER_FETCH, *ORDER_OFFSET, *ORDER_WIDTH, *ORDER_CODEC)
 MERCHANT_PAIRS = ('component-event-merchant', 'component-event-merchant-reverse')
+HEADER_PAIRS = ('component-event-headers', 'component-event-headers-reverse')
 PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS, *SUBMIT_PAIRS, *INDEX_PAIRS, *SHARE_PAIRS, *COMPAT_PAIRS,
-                 *ASSIST_PAIRS, *BROKER_PAIRS, *ORDER_PAIRS, *MERCHANT_PAIRS)
+                 *ASSIST_PAIRS, *BROKER_PAIRS, *ORDER_PAIRS, *MERCHANT_PAIRS, *HEADER_PAIRS)
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -58,7 +59,7 @@ def resolve_batch_profile():
 def batch_profile_options(profile, service):
     require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded', 'hold',
                         'local', 'omit', 'shared', 'compact', 'assist', 'broker-c1', 'fill', 'offset', 'singlelane',
-                        'merchant', 'uncompressed'),
+                        'merchant', 'uncompressed', 'headers'),
             'Unsupported checkout batch profile')
     if service == 'order':
         return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack')).lower()]

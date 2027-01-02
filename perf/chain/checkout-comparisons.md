@@ -99,6 +99,12 @@ The topic retains eight partitions and eight consumers. Both arms use one coupon
 
 After draining, the runner checks the first batch header of each populated durable order log segment and compares partition lengths on all three brokers. Divide bytes per replica by the sum of the eight final offsets on this initially empty topic. The ratio includes warmup and any retries. Segment lengths do not measure network or physical device writes. Check costs at matched clean inputs and retain LZ4 unless the benefits warrant additional bytes.
 
+## Gateway request headers
+
+`component-event-headers` and its `-reverse` variant compare the original request rewrite with `mall.gateway.combine-trace-headers=true`. A clean inbound request receives a gateway-generated response trace immediately. The authentication filter propagates the same value in the existing request rewrite, including on public routes. Any inbound tracing header selects immediate cleanup. Identity, revocation, signing, quota, cookies and payment admission stay unchanged.
+
+Verify the enabled gauge and deferred request count on each clean stage. The counter includes setup calls. Compare gateway CPU per confirmed charge and checkout latency. A deferred request may still be denied. Restore the original behavior by removing the override.
+
 ## Merchant posting fetch
 
 `component-event-merchant` and `component-event-merchant-reverse` vary only `mall.order.payment.merchant-fetch-wait-ms` between 0 and 64 in opposite orders. Zero inherits the original consumer settings. A positive override through 100 ms requires merged polls and a merchant batch limit above one. It requests at least 4 KiB per broker fetch until the broker wait expires. Scheduling and processing can add further delay. The bound applies to fetching, not the time to post.
