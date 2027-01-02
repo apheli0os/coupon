@@ -44,7 +44,7 @@ public class SeckillSoldConsumer {
     private final AdmissionInventory inventory;
     private final TransactionOperations transactions;
     private OrderCreationSignals signals;
-    private boolean fastInsert;
+    private volatile boolean fastInsert;
     private volatile int fetchWaitMs;
     private volatile int fetchMinBytes;
     private Counter fastBatches;
