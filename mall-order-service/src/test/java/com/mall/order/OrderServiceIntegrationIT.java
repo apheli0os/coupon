@@ -1745,6 +1745,21 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    @EnabledIfEnvironmentVariable(named = "MALL_ORDER_PAYMENT_MERCHANT_FETCH_WAIT_MS", matches = "64")
+    void merchantRecoveryUsesRequestedFetch(@Autowired KafkaListenerEndpointRegistry registry,
+                                            @Autowired MeterRegistry meters) {
+        var listener = MerchantPostingProbe.listener(registry);
+        var active = org.junit.jupiter.api.Assertions.assertInstanceOf(
+                org.springframework.kafka.listener.ConcurrentMessageListenerContainer.class, listener);
+        var settings = active.getContainerProperties();
+        assertTrue(settings.isSyncCommits());
+        assertEquals("false", settings.getKafkaConsumerProperties().getProperty("enable.auto.commit"));
+        assertEquals("4096", settings.getKafkaConsumerProperties().getProperty("fetch.min.bytes"));
+        assertEquals("64", settings.getKafkaConsumerProperties().getProperty("fetch.max.wait.ms"));
+        assertEquals(64.0, meters.get("mall.order.payment.merchant.fetch.wait.ms").gauge().value());
+    }
+
+    @Test
     void merchantRecoveryAcrossExpiryAndDuplicateDelivery(@Autowired KafkaListenerEndpointRegistry registry,
                                                           @Autowired MeterRegistry meters) throws Exception {
         var listener = MerchantPostingProbe.listener(registry);
