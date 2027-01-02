@@ -280,7 +280,7 @@ class LocalPaymentCombinedCaptureTest {
                         .withProperty("mall.order.payment.cache-active-flag-check", "true"),
                 registry);
         when(orders.lockConfirmedOrder(ID, USER))
-                .thenReturn(new SeckillOrderMapper.LockedConfirmedOrder(ID, USER, 0, TOTAL, DISCOUNTED, null, true));
+                .thenReturn(new SeckillOrderMapper.LockedConfirmedOrder(ID, USER, 0, null, TOTAL, DISCOUNTED, AT, true));
         when(payments.captureIfAbsent(USER, ID, DISCOUNTED)).thenReturn(1);
         when(orders.markCaptured(ID, USER)).thenReturn(1);
         when(orders.capturedActiveFlag(ID, USER)).thenReturn(null);

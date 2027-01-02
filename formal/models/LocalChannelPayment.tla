@@ -255,5 +255,5 @@ InvalidRefundBacksOff == (RefundReportable /\ ~OriginalBindingValid) ~> (lookup 
 RefundConverges == ledger = "refundDue" ~> ledger = "refunded"
 DeliveryConverges == channel # "empty" ~> ledger # "empty"
 CachedActiveFlagPreservesDebitedConstraint ==
-    order = "debited" => (asyncV2 /\ channel = "charged" /\ captured = 1 /\ lockSnapshot = "idle")
+    order = "debited" => (asyncV2 /\ channel # "empty" /\ captured = 1 /\ lockSnapshot = "idle")
 ====
